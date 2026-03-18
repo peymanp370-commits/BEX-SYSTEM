@@ -1,0 +1,472 @@
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    try {
+      if (url.pathname === "/health") {
+        await ensureTables(env);
+        return json({
+          ok: true,
+          worker: "bex-signal-tracker",
+          tracker_version: "v6-lifecycle-sync",
+          architecture: "signal-lifecycle",
+          guardSource: env.GUARD ? "service-binding" : "missing-service-binding",
+          positionSource: env.POSITION ? "service-binding" : "missing-service-binding",
+          signalSource: env.SIGNAL_ENGINE ? "service-binding" : "missing-service-binding",
+          hasDB: !!env.DB,
+          now: Date.now()
+        });
+      }
+
+      if (url.pathname === "/run") {
+        const symbolParam = url.searchParams.get("symbol") || url.searchParams.get("symbols");
+        const symbols = parseSymbols(symbolParam) || defaultSymbols();
+        const timeframe = url.searchParams.get("timeframe") || "manual";
+        const result = await runTracker(env, symbols, timeframe);
+        return json({ ok: true, mode: "manual", ...result });
+      }
+
+      if (url.pathname === "/signal") {
+        if (request.method !== "POST") {
+          return json({ ok: false, error: "Use POST for /signal" }, 405);
+        }
+        const payload = await safeJson(request);
+        const result = await trackIncomingSignal(env, payload, payload?.timeframe || "manual", "manual_post");
+        return json(result, result?.ok === false ? 400 : 200);
+      }
+
+      return json({
+        ok: true,
+        worker: "bex-signal-tracker",
+        tracker_version: "v6-lifecycle-sync",
+        architecture: "signal-lifecycle",
+        endpoints: [
+          "/health",
+          "/run",
+          "/run?symbol=XAUUSD",
+          "/run?symbols=XAUUSD,XAGUSD",
+          "POST /signal"
+        ]
+      });
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(handleSchedule(event, env));
+  }
+};
+
+async function handleSchedule(event, env) {
+  await ensureTables(env);
+  const symbols = defaultSymbols();
+
+  if (event.cron === "*/5 * * * *") {
+    await runTracker(env, symbols, "5m");
+    return;
+  }
+
+  if (event.cron === "0 */2 * * *") {
+    await runTracker(env, symbols, "2h");
+    return;
+  }
+}
+
+function defaultSymbols() {
+  return ["XAUUSD", "XAGUSD", "XAUCAD", "XAGCAD"];
+}
+
+function normalizeSymbol(symbol) {
+  const s = String(symbol || "").trim().toUpperCase();
+  if (s === "XAU") return "XAUUSD";
+  if (s === "XAG") return "XAGUSD";
+  return s;
+}
+
+function parseSymbols(raw) {
+  if (!raw) return null;
+  const out = String(raw)
+    .split(",")
+    .map(s => normalizeSymbol(s))
+    .filter(Boolean);
+  return out.length ? out : null;
+}
+
+async function ensureTables(env) {
+  if (!env.DB) throw new Error("Missing DB binding");
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS signals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      signal_id TEXT,
+      parent_signal_id TEXT,
+      symbol TEXT NOT NULL,
+      side TEXT,
+      setup_type TEXT,
+      setup_score REAL,
+      direction_bias_score REAL,
+      mtf_score REAL,
+      final_confidence REAL,
+      entry_mode TEXT,
+      entry_price REAL,
+      sl REAL,
+      tp REAL,
+      rr REAL,
+      timeframe TEXT,
+      engine_tf TEXT,
+      lifecycle_state TEXT DEFAULT 'detected',
+      execution_decision TEXT,
+      duplicate_state TEXT,
+      refresh_state TEXT,
+      source TEXT,
+      raw_json TEXT,
+      ts INTEGER NOT NULL
+    )
+  `).run();
+
+  const columns = [
+    "signal_id TEXT",
+    "parent_signal_id TEXT",
+    "side TEXT",
+    "setup_type TEXT",
+    "setup_score REAL",
+    "direction_bias_score REAL",
+    "mtf_score REAL",
+    "final_confidence REAL",
+    "entry_mode TEXT",
+    "entry_price REAL",
+    "sl REAL",
+    "tp REAL",
+    "rr REAL",
+    "engine_tf TEXT",
+    "lifecycle_state TEXT DEFAULT 'detected'",
+    "execution_decision TEXT",
+    "duplicate_state TEXT",
+    "refresh_state TEXT",
+    "source TEXT",
+    "raw_json TEXT"
+  ];
+  for (const c of columns) await tryAddColumn(env, "signals", c);
+
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_signals_signal_id ON signals(signal_id)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_signals_symbol_ts ON signals(symbol, ts DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_signals_lifecycle_ts ON signals(lifecycle_state, ts DESC)`).run();
+}
+
+async function tryAddColumn(env, table, columnDef) {
+  try {
+    await env.DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${columnDef}`).run();
+  } catch (err) {
+    const msg = String(err?.message || err).toLowerCase();
+    if (msg.includes("duplicate column") || msg.includes("already exists")) return;
+    throw err;
+  }
+}
+
+async function runTracker(env, symbols, timeframe = "manual") {
+  await ensureTables(env);
+  const results = [];
+
+  for (const symbol of symbols) {
+    try {
+      const tracked = await trackSymbolFromPipeline(env, symbol, timeframe);
+      results.push(tracked);
+    } catch (err) {
+      results.push({ symbol, ok: false, error: err?.message || String(err) });
+    }
+  }
+
+  return { ts: Date.now(), timeframe, count: results.length, results };
+}
+
+async function trackSymbolFromPipeline(env, symbol, timeframe) {
+  const s = normalizeSymbol(symbol);
+  const signalData = await fetchPipelineSignal(env, s);
+  if (!signalData?.ok) {
+    return {
+      symbol: s,
+      ok: false,
+      stage: signalData?.stage || "signal",
+      error: signalData?.error || signalData?.reason || "Signal pipeline failed"
+    };
+  }
+
+  const signal = extractSignalRecord(signalData, s, timeframe);
+  const dup = await findRecentDuplicate(env, signal);
+  if (dup) {
+    return {
+      ok: true,
+      symbol: s,
+      skipped: true,
+      duplicate: true,
+      signal_id: signal.signal_id,
+      duplicate_state: "duplicate_recent_signal",
+      lifecycle_state: "detected"
+    };
+  }
+
+  await insertSignal(env, signal);
+  return {
+    ok: true,
+    symbol: s,
+    signal_id: signal.signal_id,
+    setup_type: signal.setup_type,
+    side: signal.side,
+    setup_score: signal.setup_score,
+    final_confidence: signal.final_confidence,
+    entry_mode: signal.entry_mode,
+    entry_price: signal.entry_price,
+    sl: signal.sl,
+    tp: signal.tp,
+    rr: signal.rr,
+    lifecycle_state: signal.lifecycle_state,
+    execution_decision: signal.execution_decision,
+    source: signal.source
+  };
+}
+
+async function trackIncomingSignal(env, payload, timeframe = "manual", source = "manual_post") {
+  await ensureTables(env);
+  if (!payload || typeof payload !== "object") {
+    return { ok: false, error: "Missing JSON payload" };
+  }
+
+  const symbol = normalizeSymbol(payload.symbol || payload?.signal?.symbol);
+  if (!symbol) return { ok: false, error: "Missing symbol" };
+
+  const signal = extractSignalRecord({ ok: true, signal: payload.signal || payload, source }, symbol, timeframe);
+  const dup = await findRecentDuplicate(env, signal);
+  if (dup) {
+    return {
+      ok: true,
+      skipped: true,
+      duplicate: true,
+      signal_id: signal.signal_id,
+      duplicate_state: "duplicate_recent_signal"
+    };
+  }
+
+  await insertSignal(env, signal);
+  return { ok: true, signal_id: signal.signal_id, lifecycle_state: signal.lifecycle_state };
+}
+
+async function fetchPipelineSignal(env, symbol) {
+  if (env.POSITION && typeof env.POSITION.fetch === "function") {
+    const res = await env.POSITION.fetch(`https://internal/prepare?symbol=${encodeURIComponent(symbol)}`, {
+      method: "GET",
+      headers: { accept: "application/json" }
+    });
+    const data = await parseJsonResponse(res, `Position engine failed for ${symbol}`);
+    if (data?.ok) return { ...data, source: "bex-position-engine" };
+  }
+
+  if (env.GUARD && typeof env.GUARD.fetch === "function") {
+    const res = await env.GUARD.fetch(`https://internal/check?symbol=${encodeURIComponent(symbol)}`, {
+      method: "GET",
+      headers: { accept: "application/json" }
+    });
+    const data = await parseJsonResponse(res, `Execution guard failed for ${symbol}`);
+    if (data?.ok) return { ...data, source: "bex-execution-guard" };
+  }
+
+  if (env.SIGNAL_ENGINE && typeof env.SIGNAL_ENGINE.fetch === "function") {
+    const res = await env.SIGNAL_ENGINE.fetch(`https://internal/run?symbol=${encodeURIComponent(symbol)}`, {
+      method: "GET",
+      headers: { accept: "application/json" }
+    });
+    const data = await parseJsonResponse(res, `Signal engine failed for ${symbol}`);
+    if (data?.ok) return { ...data, source: "bex-signal-engine" };
+  }
+
+  throw new Error(`No pipeline source available for ${symbol}`);
+}
+
+async function parseJsonResponse(res, context) {
+  const text = await res.text();
+  if (!res.ok) throw new Error(`${context}: ${res.status} - ${text}`);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${context}: invalid JSON`);
+  }
+}
+
+function extractSignalRecord(data, symbol, timeframe) {
+  const top = data?.top_candidate || data?.signal?.top_candidate || data?.setup_candidates?.[0] || data?.signal?.setup_candidates?.[0] || null;
+  const sig = data?.signal || data || {};
+  const source = data?.source || "pipeline";
+  const side = upper(sig.side || top?.side);
+  const setupType = upper(sig.setup_type || sig.type || top?.setup_type);
+  const signalId = String(sig.signal_id || top?.signal_id || buildSignalId(symbol, setupType, side));
+  const entryMode = String(sig.entry_mode || top?.entry_mode || "market");
+  const setupZone = top?.setup_zone || sig.setup_zone || {};
+  const entryPrice = num(sig.entry || sig.entry_price || setupZone.reference_entry || setupZone.mid || setupZone.anchor);
+  const sl = num(sig.sl || sig.stop_loss || sig.sl_price || sig?.sl_reference?.price || top?.sl_reference?.price);
+  const tp = num(sig.tp || sig.take_profit || sig.tp_price || sig?.tp_reference?.price || top?.tp_reference?.price);
+  const rr = num(sig.rr || calcRR(entryPrice, sl, tp));
+  const lifecycleState = String(sig.lifecycle_state || inferLifecycleState(sig)).toLowerCase();
+  const executionDecision = String(sig.execution_decision || inferExecutionDecision(sig)).toLowerCase();
+
+  return {
+    signal_id: signalId,
+    parent_signal_id: nullableString(sig.parent_signal_id || null),
+    symbol,
+    side,
+    setup_type: setupType,
+    setup_score: num(sig.setup_score || top?.setup_score),
+    direction_bias_score: num(sig.direction_bias_score || sig.directional_conviction || top?.direction_bias_score),
+    mtf_score: num(sig.mtf_score || top?.mtf_score),
+    final_confidence: num(sig.final_confidence || sig.confidence || top?.final_confidence || top?.setup_score),
+    entry_mode: entryMode,
+    entry_price: entryPrice,
+    sl,
+    tp,
+    rr,
+    timeframe: String(timeframe || sig.timeframe || "manual"),
+    engine_tf: nullableString(sig.tf || sig.engine_tf || top?.tf || null),
+    lifecycle_state: lifecycleState,
+    execution_decision: executionDecision,
+    duplicate_state: nullableString(sig.duplicate_state || null),
+    refresh_state: nullableString(sig.refresh_state || null),
+    source,
+    raw_json: JSON.stringify(data),
+    ts: Date.now()
+  };
+}
+
+function inferLifecycleState(sig) {
+  if (sig.prepared_order || sig.execution_payload) return "prepared";
+  if (sig.allowed === false) return "guarded_out";
+  return "detected";
+}
+
+function inferExecutionDecision(sig) {
+  if (sig.allowed === true) return "allowed";
+  if (sig.allowed === false) return "rejected";
+  return "observed";
+}
+
+async function findRecentDuplicate(env, signal) {
+  return env.DB.prepare(`
+    SELECT id, ts
+    FROM signals
+    WHERE symbol = ?
+      AND COALESCE(signal_id, '') = COALESCE(?, '')
+      AND COALESCE(side, '') = COALESCE(?, '')
+      AND COALESCE(setup_type, '') = COALESCE(?, '')
+      AND ts >= ?
+    ORDER BY ts DESC
+    LIMIT 1
+  `).bind(
+    signal.symbol,
+    signal.signal_id,
+    signal.side,
+    signal.setup_type,
+    Date.now() - (4 * 60 * 1000)
+  ).first();
+}
+
+async function insertSignal(env, signal) {
+  await env.DB.prepare(`
+    INSERT INTO signals (
+      signal_id,
+      parent_signal_id,
+      symbol,
+      side,
+      setup_type,
+      setup_score,
+      direction_bias_score,
+      mtf_score,
+      final_confidence,
+      entry_mode,
+      entry_price,
+      sl,
+      tp,
+      rr,
+      timeframe,
+      engine_tf,
+      lifecycle_state,
+      execution_decision,
+      duplicate_state,
+      refresh_state,
+      source,
+      raw_json,
+      ts
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    signal.signal_id,
+    signal.parent_signal_id,
+    signal.symbol,
+    signal.side,
+    signal.setup_type,
+    signal.setup_score,
+    signal.direction_bias_score,
+    signal.mtf_score,
+    signal.final_confidence,
+    signal.entry_mode,
+    signal.entry_price,
+    signal.sl,
+    signal.tp,
+    signal.rr,
+    signal.timeframe,
+    signal.engine_tf,
+    signal.lifecycle_state,
+    signal.execution_decision,
+    signal.duplicate_state,
+    signal.refresh_state,
+    signal.source,
+    signal.raw_json,
+    signal.ts
+  ).run();
+}
+
+function buildSignalId(symbol, setupType, side) {
+  return `${normalizeSymbol(symbol)}:${String(setupType || "SETUP").toUpperCase()}:${String(side || "NA").toUpperCase()}:${Date.now()}`;
+}
+
+function calcRR(entry, sl, tp) {
+  if (!isFiniteNum(entry) || !isFiniteNum(sl) || !isFiniteNum(tp)) return null;
+  const risk = Math.abs(entry - sl);
+  const reward = Math.abs(tp - entry);
+  if (!(risk > 0) || !(reward > 0)) return null;
+  return reward / risk;
+}
+
+function upper(v) {
+  const s = String(v || "").trim().toUpperCase();
+  return s || null;
+}
+
+function nullableString(v) {
+  if (v == null) return null;
+  const s = String(v).trim();
+  return s || null;
+}
+
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isFiniteNum(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+async function safeJson(request) {
+  try {
+    return await request.json();
+  } catch {
+    return null;
+  }
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store"
+    }
+  });
+}

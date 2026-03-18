@@ -1,0 +1,443 @@
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    try {
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-market-regime",
+          now: Date.now(),
+          hasDB: !!env.DB,
+          mode: "router",
+          supported_setups: [
+            "TREND_PULLBACK",
+            "BREAKOUT_CONTINUATION",
+            "REVERSAL_EXHAUSTION"
+          ],
+          router_version: "v1.4-soft-router"
+        });
+      }
+
+      if (url.pathname === "/rules") {
+        return json({ ok: true, rules: ROUTER_RULES, router_version: "v1.4-soft-router" });
+      }
+
+      if (url.pathname === "/route" || url.pathname === "/run") {
+        const symbol = (url.searchParams.get("symbol") || "XAUUSD").toUpperCase().trim();
+        const tf = (url.searchParams.get("tf") || "15m").toLowerCase();
+        const limit = clampInt(url.searchParams.get("limit"), 80, 20, 240);
+
+        const table = tableForTf(tf);
+        const rows = await env.DB.prepare(`
+          SELECT symbol, bucket, open, high, low, close
+          FROM ${table}
+          WHERE symbol = ?
+          ORDER BY bucket DESC
+          LIMIT ?
+        `).bind(symbol, limit).all();
+
+        const candles = (rows.results || []).reverse().map(normalizeCandle);
+
+        if (candles.length < 20) {
+          return json({
+            ok: false,
+            error: "not enough candles",
+            symbol,
+            tf,
+            count: candles.length,
+            need: 20
+          }, 400);
+        }
+
+        const analysis = analyzeRegime(candles);
+        const routing = buildRouting(analysis.regime, analysis.regime_confidence, analysis);
+
+        return json({
+          ok: true,
+          symbol,
+          tf,
+          candles: candles.length,
+          ...analysis,
+          ...routing
+        });
+      }
+
+      return json({
+        ok: true,
+        endpoints: [
+          "/health",
+          "/rules",
+          "/run?symbol=XAUUSD&tf=15m&limit=80",
+          "/route?symbol=XAGUSD&tf=15m&limit=80"
+        ],
+        router_version: "v1.4-soft-router"
+      });
+    } catch (err) {
+      return json({
+        ok: false,
+        error: err?.message || String(err)
+      }, 500);
+    }
+  }
+};
+
+const ROUTER_RULES = {
+  TREND: {
+    preferred_setup: "TREND_PULLBACK",
+    allowed_setups: ["TREND_PULLBACK", "BREAKOUT_CONTINUATION"],
+    blocked_setups: ["REVERSAL_EXHAUSTION"],
+    bonuses: {
+      TREND_PULLBACK: 8,
+      BREAKOUT_CONTINUATION: 3,
+      REVERSAL_EXHAUSTION: -12
+    }
+  },
+  BREAKOUT: {
+    preferred_setup: "BREAKOUT_CONTINUATION",
+    allowed_setups: ["BREAKOUT_CONTINUATION", "TREND_PULLBACK"],
+    blocked_setups: ["REVERSAL_EXHAUSTION"],
+    bonuses: {
+      BREAKOUT_CONTINUATION: 8,
+      TREND_PULLBACK: 2,
+      REVERSAL_EXHAUSTION: -12
+    }
+  },
+  RANGE: {
+    preferred_setup: "REVERSAL_EXHAUSTION",
+    allowed_setups: ["REVERSAL_EXHAUSTION"],
+    blocked_setups: ["TREND_PULLBACK", "BREAKOUT_CONTINUATION"],
+    medium_allowed_setups: ["REVERSAL_EXHAUSTION", "TREND_PULLBACK"],
+    medium_blocked_setups: ["BREAKOUT_CONTINUATION"],
+    bonuses: {
+      REVERSAL_EXHAUSTION: 8,
+      TREND_PULLBACK: -10,
+      BREAKOUT_CONTINUATION: -10
+    },
+    soft_allowed_setups: ["TREND_PULLBACK", "BREAKOUT_CONTINUATION", "REVERSAL_EXHAUSTION"],
+    soft_blocked_setups: [],
+    medium_bonuses: {
+      REVERSAL_EXHAUSTION: 7,
+      TREND_PULLBACK: -2,
+      BREAKOUT_CONTINUATION: -5
+    },
+    soft_bonuses: {
+      REVERSAL_EXHAUSTION: 6,
+      TREND_PULLBACK: -3,
+      BREAKOUT_CONTINUATION: -3
+    }
+  }
+};
+
+function analyzeRegime(candles) {
+  const closes = candles.map(c => c.close);
+  const lastBar = candles[candles.length - 1];
+
+  const firstClose = closes[0];
+  const lastClose = closes[closes.length - 1];
+  if (!Number.isFinite(firstClose) || !Number.isFinite(lastClose) || firstClose <= 0) {
+    throw new Error("invalid close data");
+  }
+
+  const e9 = ema(closes, 9);
+  const e20 = ema(closes, 20);
+  const e50 = ema(closes, 50);
+  const hasE50 = Number.isFinite(e50);
+  const r = rsi(closes, 14);
+  const a = atr(candles, 14) || (lastClose * 0.002);
+  const s6 = slope(closes.slice(-12), 6);
+  const s10 = slope(closes.slice(-20), 10);
+
+  const netMovePct = ((lastClose - firstClose) / firstClose) * 100;
+  const avgRangePct = avg(candles.map(c => ((c.high - c.low) / Math.max(c.close, 1e-9)) * 100));
+  const avgBodyPct = avg(candles.map(c => (Math.abs(c.close - c.open) / Math.max(c.close, 1e-9)) * 100));
+
+  const recent = candles.slice(-18);
+  const prevRecent = candles.slice(-19, -1);
+  const recentHigh = Math.max(...recent.map(c => c.high));
+  const recentLow = Math.min(...recent.map(c => c.low));
+  const prevHigh = prevRecent.length ? Math.max(...prevRecent.map(c => c.high)) : recentHigh;
+  const prevLow = prevRecent.length ? Math.min(...prevRecent.map(c => c.low)) : recentLow;
+
+  const lastRange = Math.max(lastBar.high - lastBar.low, 1e-9);
+  const lastBody = Math.abs(lastBar.close - lastBar.open);
+  const bodyRatio = lastBody / lastRange;
+  const closeLocation = (lastBar.close - lastBar.low) / lastRange;
+  const expansionBodyAtr = lastBody / Math.max(a, 1e-9);
+
+  const breakoutUp = lastBar.close > prevHigh && (lastBar.close - prevHigh) > a * 0.10;
+  const breakoutDown = lastBar.close < prevLow && (prevLow - lastBar.close) > a * 0.10;
+  const breakoutDirectionalQuality = (
+    (breakoutUp && closeLocation >= 0.68) ||
+    (breakoutDown && closeLocation <= 0.32)
+  );
+  const breakoutBodyQuality = expansionBodyAtr >= 0.38 && bodyRatio >= 0.55;
+  const breakoutBar = (breakoutUp || breakoutDown) && breakoutDirectionalQuality && breakoutBodyQuality;
+
+  const slopeUp = s6 > 0 && s10 > 0;
+  const slopeDown = s6 < 0 && s10 < 0;
+  const stackedUp = Number.isFinite(e9) && Number.isFinite(e20) && lastClose > e9 && e9 > e20 && (!hasE50 || e20 > e50);
+  const stackedDown = Number.isFinite(e9) && Number.isFinite(e20) && lastClose < e9 && e9 < e20 && (!hasE50 || e20 < e50);
+  const rsiUpOk = !Number.isFinite(r) || r >= 52;
+  const rsiDownOk = !Number.isFinite(r) || r <= 48;
+
+  const trendUp = stackedUp && slopeUp && rsiUpOk;
+  const trendDown = stackedDown && slopeDown && rsiDownOk;
+  const trendAligned = trendUp || trendDown;
+
+  const structureScore = scoreStructure({
+    lastClose, e20, e50, hasE50, s6, s10, r,
+    trendUp, trendDown, stackedUp, stackedDown, a
+  });
+  const directionalMoveScore = clamp(Math.abs(netMovePct) / 0.55, 0, 1);
+  const volatilityScore = clamp(avgRangePct / 0.55, 0, 1);
+  const compressionScore = clamp(1 - avgRangePct / 0.24, 0, 1);
+  const bodyExpansionScore = clamp(avgBodyPct / 0.24, 0, 1);
+  const breakoutQualityScore = clamp((expansionBodyAtr / 0.9) * 0.55 + bodyRatio * 0.45, 0, 1);
+
+  let regime = "RANGE";
+  let regime_confidence = 44;
+  const reasons = [];
+
+  if (
+    breakoutBar &&
+    breakoutQualityScore >= 0.58 &&
+    (trendAligned || directionalMoveScore >= 0.28 || volatilityScore >= 0.58)
+  ) {
+    regime = "BREAKOUT";
+    regime_confidence = round(
+      62 + (breakoutQualityScore * 14) + (volatilityScore * 8) + (trendAligned ? 6 : 0) + (directionalMoveScore * 4),
+      2
+    );
+    reasons.push("range_expansion_detected", "breakout_bar_present");
+    if (trendAligned) reasons.push("trend_to_expansion_transition");
+  } else if (trendAligned && structureScore >= 0.50 && directionalMoveScore >= 0.22) {
+    regime = "TREND";
+    regime_confidence = round(
+      56 + (structureScore * 18) + (directionalMoveScore * 12) + ((1 - clamp(avgRangePct / 1.0, 0, 1)) * 5),
+      2
+    );
+    reasons.push("ema_structure_aligned", "directional_persistence_present");
+  } else {
+    regime = "RANGE";
+    regime_confidence = round(
+      50 + (compressionScore * 14) + ((1 - directionalMoveScore) * 10) + ((1 - structureScore) * 8),
+      2
+    );
+    reasons.push("directional_structure_weak", "expansion_not_confirmed");
+  }
+
+  if (!hasE50) reasons.push("e50_unavailable_using_reduced_structure_weight");
+
+  regime_confidence = clamp(round(regime_confidence, 2), 1, 99);
+
+  return {
+    regime,
+    regime_confidence,
+    score: round(regime_confidence / 100, 4),
+    net_move_pct: round(netMovePct, 4),
+    volatility: round(avgRangePct, 4),
+    avg_body_pct: round(avgBodyPct, 4),
+    structure: {
+      trend_up: trendUp,
+      trend_down: trendDown,
+      aligned: trendAligned,
+      score: round(structureScore, 4),
+      stacked_up: stackedUp,
+      stacked_down: stackedDown,
+      e50_available: hasE50,
+      e9: safeRound(e9, 6),
+      e20: safeRound(e20, 6),
+      e50: safeRound(e50, 6),
+      rsi14: safeRound(r, 4),
+      slope_6: round(s6, 6),
+      slope_10: round(s10, 6)
+    },
+    breakout_context: {
+      breakout_up: breakoutUp,
+      breakout_down: breakoutDown,
+      breakout_bar: breakoutBar,
+      breakout_quality: round(breakoutQualityScore, 4),
+      body_ratio: round(bodyRatio, 4),
+      close_location: round(closeLocation, 4),
+      expansion_body_atr: round(expansionBodyAtr, 4),
+      recent_high: round(recentHigh, 6),
+      recent_low: round(recentLow, 6),
+      prev_high: round(prevHigh, 6),
+      prev_low: round(prevLow, 6)
+    },
+    reasons
+  };
+}
+
+function buildRouting(regime, regimeConfidence, analysis) {
+  const rules = ROUTER_RULES[regime] || ROUTER_RULES.RANGE;
+  const confidenceTier = regimeConfidence >= 75 ? "HIGH" : regimeConfidence >= 58 ? "MEDIUM" : "LOW";
+
+  const isLowConfidenceRange = regime === "RANGE" && regimeConfidence < 68;
+  const isMediumConfidenceRange = regime === "RANGE" && regimeConfidence >= 68 && regimeConfidence < 78;
+  const blockingMode = isLowConfidenceRange ? "SOFT" : isMediumConfidenceRange ? "MIXED" : "HARD";
+
+  const allowedSetups = isLowConfidenceRange
+    ? (rules.soft_allowed_setups || rules.allowed_setups || [])
+    : isMediumConfidenceRange
+      ? (rules.medium_allowed_setups || rules.allowed_setups || [])
+      : (rules.allowed_setups || []);
+
+  const blockedSetups = isLowConfidenceRange
+    ? (rules.soft_blocked_setups || [])
+    : isMediumConfidenceRange
+      ? (rules.medium_blocked_setups || rules.blocked_setups || [])
+      : (rules.blocked_setups || []);
+
+  const bonuses = isLowConfidenceRange
+    ? (rules.soft_bonuses || rules.bonuses || {})
+    : isMediumConfidenceRange
+      ? (rules.medium_bonuses || rules.bonuses || {})
+      : (rules.bonuses || {});
+
+  const setup_bias = {
+    TREND_PULLBACK: bonuses.TREND_PULLBACK || 0,
+    BREAKOUT_CONTINUATION: bonuses.BREAKOUT_CONTINUATION || 0,
+    REVERSAL_EXHAUSTION: bonuses.REVERSAL_EXHAUSTION || 0
+  };
+
+  const route_notes = [];
+  if (regime === "TREND") route_notes.push("favor_continuation_not_fade");
+  if (regime === "BREAKOUT") route_notes.push("favor_expansion_followthrough");
+  if (regime === "RANGE" && isLowConfidenceRange) route_notes.push("favor_mean_reversion_but_do_not_hard_block");
+  if (regime === "RANGE" && isMediumConfidenceRange) route_notes.push("favor_mean_reversion_but_allow_selective_pullbacks");
+  if (regime === "RANGE" && !isLowConfidenceRange && !isMediumConfidenceRange) route_notes.push("favor_mean_reversion_only");
+  if (confidenceTier === "LOW") route_notes.push("routing_soft_not_absolute");
+  if (!analysis.structure.e50_available) route_notes.push("structure_weight_reduced_due_to_missing_e50");
+
+  return {
+    preferred_setup: rules.preferred_setup,
+    allowed_setups: allowedSetups,
+    blocked_setups: blockedSetups,
+    setup_bias,
+    confidence_tier: confidenceTier,
+    blocking_mode: blockingMode,
+    route_notes,
+    router_version: "v1.4-soft-router"
+  };
+}
+
+function scoreStructure({ lastClose, e20, e50, hasE50, s6, s10, r, trendUp, trendDown, stackedUp, stackedDown, a }) {
+  let score = 0;
+  const slopesAligned = Math.sign(s6) === Math.sign(s10) && Math.abs(s10) > a * 0.015;
+
+  if (stackedUp || stackedDown) score += hasE50 ? 0.30 : 0.22;
+  if (slopesAligned) score += 0.18;
+  if (trendUp || trendDown) score += 0.20;
+
+  if (Number.isFinite(e20) && Math.abs(lastClose - e20) > a * 0.10) score += 0.07;
+  if (hasE50 && Number.isFinite(e50) && Math.abs(e20 - e50) > a * 0.10) score += 0.07;
+
+  if (trendUp && Number.isFinite(r) && r >= 54) score += 0.06;
+  if (trendDown && Number.isFinite(r) && r <= 46) score += 0.06;
+
+  if (Number.isFinite(e20) && Math.abs(lastClose - e20) <= a * 0.06) score -= 0.05;
+
+  return clamp(score, 0, 1);
+}
+
+function normalizeCandle(row) {
+  return {
+    t: Number(row.bucket || 0),
+    open: Number(row.open),
+    high: Number(row.high),
+    low: Number(row.low),
+    close: Number(row.close)
+  };
+}
+
+function tableForTf(tf) {
+  if (tf === "1m") return "candles_1m";
+  if (tf === "5m") return "candles_5m";
+  if (tf === "15m") return "candles_15m";
+  if (tf === "1h") return "candles_1h";
+  return "candles_15m";
+}
+
+function avg(arr) {
+  if (!arr?.length) return 0;
+  return arr.reduce((sum, n) => sum + Number(n || 0), 0) / arr.length;
+}
+
+function clamp(n, min, max) {
+  return Math.max(min, Math.min(max, Number(n)));
+}
+
+function clampInt(value, fallback, min, max) {
+  const n = parseInt(value, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function round(n, d = 4) {
+  const p = 10 ** d;
+  return Math.round(Number(n) * p) / p;
+}
+
+function safeRound(n, d = 4) {
+  return Number.isFinite(n) ? round(n, d) : null;
+}
+
+function ema(values, period) {
+  if (!Array.isArray(values) || values.length < period) return null;
+  const k = 2 / (period + 1);
+  let out = avg(values.slice(0, period));
+  for (let i = period; i < values.length; i += 1) {
+    out = (values[i] * k) + (out * (1 - k));
+  }
+  return out;
+}
+
+function rsi(values, period = 14) {
+  if (!Array.isArray(values) || values.length < period + 1) return null;
+  let gain = 0;
+  let loss = 0;
+  for (let i = values.length - period; i < values.length; i += 1) {
+    const prev = values[i - 1];
+    const curr = values[i];
+    const diff = curr - prev;
+    if (diff >= 0) gain += diff;
+    else loss += Math.abs(diff);
+  }
+  if (loss === 0) return 100;
+  const rs = gain / loss;
+  return 100 - (100 / (1 + rs));
+}
+
+function atr(candles, period = 14) {
+  if (!Array.isArray(candles) || candles.length < period + 1) return null;
+  const trs = [];
+  for (let i = 1; i < candles.length; i += 1) {
+    const c = candles[i];
+    const p = candles[i - 1];
+    const tr = Math.max(
+      c.high - c.low,
+      Math.abs(c.high - p.close),
+      Math.abs(c.low - p.close)
+    );
+    trs.push(tr);
+  }
+  return avg(trs.slice(-period));
+}
+
+function slope(values, lookback = 6) {
+  if (!Array.isArray(values) || values.length < lookback) return 0;
+  const seg = values.slice(-lookback);
+  return (seg[seg.length - 1] - seg[0]) / Math.max(lookback - 1, 1);
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store"
+    }
+  });
+}

@@ -1,0 +1,394 @@
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    try {
+      if (!env.DB) throw new Error("Missing DB binding");
+      await ensureTables(env.DB);
+
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-direction-probability-engine-v6",
+          hasDB: !!env.DB,
+          endpoints: ["/health", "/learn", "/rate", "/stats"],
+          notes: [
+            "Outcome-based direction rates",
+            "Buy/Sell rate by setup/regime/session/timeframe",
+            "Confidence is sample-size aware"
+          ]
+        });
+      }
+
+      if (url.pathname === "/learn") {
+        const days = clampInt(url.searchParams.get("days"), 120, 1, 3650);
+        const since = Date.now() - days * 24 * 60 * 60 * 1000;
+        const symbol = txt(url.searchParams.get("symbol"));
+
+        const rows = await env.DB.prepare(`
+          SELECT
+            UPPER(TRIM(COALESCE(symbol, ''))) AS symbol,
+            UPPER(TRIM(COALESCE(entry_side_real, side, 'UNKNOWN'))) AS side_key,
+            UPPER(TRIM(COALESCE(setup, setup_type, 'UNKNOWN'))) AS setup_type,
+            UPPER(TRIM(COALESCE(regime, regime_hint, 'UNKNOWN'))) AS regime_key,
+            UPPER(TRIM(COALESCE(session, session_name, 'UNKNOWN'))) AS session_key,
+            UPPER(TRIM(COALESCE(timeframe, tf, 'UNKNOWN'))) AS timeframe_key,
+            COUNT(*) AS trades,
+            SUM(CASE WHEN COALESCE(final_trade_result, CASE WHEN pnl_net > 0 THEN 'WIN' WHEN pnl_net < 0 THEN 'LOSS' ELSE 'FLAT' END) = 'WIN' THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN COALESCE(final_trade_result, CASE WHEN pnl_net > 0 THEN 'WIN' WHEN pnl_net < 0 THEN 'LOSS' ELSE 'FLAT' END) = 'LOSS' THEN 1 ELSE 0 END) AS losses,
+            SUM(CASE WHEN COALESCE(final_trade_result, CASE WHEN pnl_net > 0 THEN 'WIN' WHEN pnl_net < 0 THEN 'LOSS' ELSE 'FLAT' END) = 'FLAT' THEN 1 ELSE 0 END) AS flats,
+            AVG(COALESCE(pnl_net, 0)) AS avg_pnl,
+            SUM(COALESCE(pnl_net, 0)) AS total_pnl,
+            AVG(CASE WHEN COALESCE(pnl_net, 0) > 0 THEN pnl_net END) AS avg_win,
+            AVG(CASE WHEN COALESCE(pnl_net, 0) < 0 THEN pnl_net END) AS avg_loss
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+            AND COALESCE(symbol, '') != ''
+            ${symbol ? "AND UPPER(TRIM(symbol)) = ?" : ""}
+          GROUP BY symbol, side_key, setup_type, regime_key, session_key, timeframe_key
+          ORDER BY symbol ASC, setup_type ASC, side_key ASC
+        `).bind(...(symbol ? [since, symbol] : [since])).all();
+
+        const learned = [];
+        for (const row of rows.results || []) {
+          const rec = normalizeLearnedRow(row);
+          learned.push(rec);
+          await upsertRate(env.DB, rec);
+        }
+
+        return json({ ok: true, days, symbol: symbol || null, count: learned.length, learned });
+      }
+
+      if (url.pathname === "/rate") {
+        const symbol = txt(url.searchParams.get("symbol"));
+        const setup_type = txt(url.searchParams.get("setup_type"));
+        const regime = txt(url.searchParams.get("regime") || url.searchParams.get("regime_hint"));
+        const session = txt(url.searchParams.get("session"));
+        const timeframe = txt(url.searchParams.get("timeframe") || url.searchParams.get("tf"));
+
+        if (!symbol) return json({ ok: false, error: "Missing symbol" }, 400);
+
+        const rate = await computeDirectionRate(env.DB, {
+          symbol,
+          setup_type,
+          regime,
+          session,
+          timeframe
+        });
+
+        return json({ ok: true, ...rate });
+      }
+
+      if (url.pathname === "/stats") {
+        const symbol = txt(url.searchParams.get("symbol"));
+        const rows = await env.DB.prepare(`
+          SELECT
+            symbol,
+            setup_type,
+            regime,
+            session,
+            timeframe,
+            buy_trades,
+            buy_wins,
+            buy_losses,
+            buy_flats,
+            buy_rate,
+            sell_trades,
+            sell_wins,
+            sell_losses,
+            sell_flats,
+            sell_rate,
+            direction_bias_score,
+            sample_size,
+            confidence_in_rate,
+            avg_buy_pnl,
+            avg_sell_pnl,
+            total_buy_pnl,
+            total_sell_pnl,
+            updated_at
+          FROM direction_probability_stats
+          ${symbol ? "WHERE symbol = ?" : ""}
+          ORDER BY symbol ASC, setup_type ASC, regime ASC, session ASC, timeframe ASC
+        `).bind(...(symbol ? [symbol] : [])).all();
+
+        return json({ ok: true, symbol: symbol || null, count: rows.results?.length || 0, rates: rows.results || [] });
+      }
+
+      return json({ ok: false, error: "Not found", path: url.pathname }, 404);
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+};
+
+async function ensureTables(db) {
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS direction_probability_stats (
+      symbol TEXT NOT NULL,
+      setup_type TEXT NOT NULL,
+      regime TEXT NOT NULL,
+      session TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      buy_trades INTEGER,
+      buy_wins INTEGER,
+      buy_losses INTEGER,
+      buy_flats INTEGER,
+      buy_rate REAL,
+      sell_trades INTEGER,
+      sell_wins INTEGER,
+      sell_losses INTEGER,
+      sell_flats INTEGER,
+      sell_rate REAL,
+      direction_bias_score REAL,
+      sample_size INTEGER,
+      confidence_in_rate REAL,
+      avg_buy_pnl REAL,
+      avg_sell_pnl REAL,
+      total_buy_pnl REAL,
+      total_sell_pnl REAL,
+      updated_at INTEGER,
+      PRIMARY KEY (symbol, setup_type, regime, session, timeframe)
+    )
+  `).run();
+}
+
+function normalizeLearnedRow(r) {
+  const symbol = txt(r.symbol) || 'UNKNOWN';
+  const side = txt(r.side_key) || 'UNKNOWN';
+  const setup_type = txt(r.setup_type) || 'UNKNOWN';
+  const regime = txt(r.regime_key) || 'UNKNOWN';
+  const session = txt(r.session_key) || 'UNKNOWN';
+  const timeframe = txt(r.timeframe_key) || 'UNKNOWN';
+  const trades = int(r.trades);
+  const wins = int(r.wins);
+  const losses = int(r.losses);
+  const flats = int(r.flats);
+  const sideRate = smoothedRate(wins, trades);
+  const avgPnl = num(r.avg_pnl);
+  const totalPnl = num(r.total_pnl);
+  const avgWin = num(r.avg_win);
+  const avgLoss = num(r.avg_loss);
+  const expectancy = expectancyScore(sideRate, avgWin, avgLoss, avgPnl);
+  return {
+    symbol,
+    side,
+    setup_type,
+    regime,
+    session,
+    timeframe,
+    trades,
+    wins,
+    losses,
+    flats,
+    side_rate: sideRate,
+    avg_pnl: avgPnl,
+    total_pnl: totalPnl,
+    avg_win: avgWin,
+    avg_loss: avgLoss,
+    expectancy_score: expectancy,
+    updated_at: Date.now()
+  };
+}
+
+async function upsertRate(db, rec) {
+  const existing = await db.prepare(`
+    SELECT * FROM direction_probability_stats
+    WHERE symbol = ? AND setup_type = ? AND regime = ? AND session = ? AND timeframe = ?
+  `).bind(rec.symbol, rec.setup_type, rec.regime, rec.session, rec.timeframe).first();
+
+  const base = existing || {};
+  const isBuy = rec.side === 'BUY';
+  const buyTrades = isBuy ? rec.trades : int(base.buy_trades);
+  const buyWins = isBuy ? rec.wins : int(base.buy_wins);
+  const buyLosses = isBuy ? rec.losses : int(base.buy_losses);
+  const buyFlats = isBuy ? rec.flats : int(base.buy_flats);
+  const buyRate = isBuy ? rec.side_rate : num(base.buy_rate);
+  const sellTrades = !isBuy ? rec.trades : int(base.sell_trades);
+  const sellWins = !isBuy ? rec.wins : int(base.sell_wins);
+  const sellLosses = !isBuy ? rec.losses : int(base.sell_losses);
+  const sellFlats = !isBuy ? rec.flats : int(base.sell_flats);
+  const sellRate = !isBuy ? rec.side_rate : num(base.sell_rate);
+  const avgBuyPnl = isBuy ? rec.avg_pnl : num(base.avg_buy_pnl);
+  const avgSellPnl = !isBuy ? rec.avg_pnl : num(base.avg_sell_pnl);
+  const totalBuyPnl = isBuy ? rec.total_pnl : num(base.total_buy_pnl);
+  const totalSellPnl = !isBuy ? rec.total_pnl : num(base.total_sell_pnl);
+  const sampleSize = buyTrades + sellTrades;
+  const directionBiasScore = deriveDirectionBias(buyRate, sellRate, buyTrades, sellTrades, avgBuyPnl, avgSellPnl);
+  const confidenceInRate = deriveConfidenceInRate(sampleSize, buyTrades, sellTrades, buyRate, sellRate);
+
+  await db.prepare(`
+    INSERT INTO direction_probability_stats (
+      symbol, setup_type, regime, session, timeframe,
+      buy_trades, buy_wins, buy_losses, buy_flats, buy_rate,
+      sell_trades, sell_wins, sell_losses, sell_flats, sell_rate,
+      direction_bias_score, sample_size, confidence_in_rate,
+      avg_buy_pnl, avg_sell_pnl, total_buy_pnl, total_sell_pnl, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(symbol, setup_type, regime, session, timeframe) DO UPDATE SET
+      buy_trades = excluded.buy_trades,
+      buy_wins = excluded.buy_wins,
+      buy_losses = excluded.buy_losses,
+      buy_flats = excluded.buy_flats,
+      buy_rate = excluded.buy_rate,
+      sell_trades = excluded.sell_trades,
+      sell_wins = excluded.sell_wins,
+      sell_losses = excluded.sell_losses,
+      sell_flats = excluded.sell_flats,
+      sell_rate = excluded.sell_rate,
+      direction_bias_score = excluded.direction_bias_score,
+      sample_size = excluded.sample_size,
+      confidence_in_rate = excluded.confidence_in_rate,
+      avg_buy_pnl = excluded.avg_buy_pnl,
+      avg_sell_pnl = excluded.avg_sell_pnl,
+      total_buy_pnl = excluded.total_buy_pnl,
+      total_sell_pnl = excluded.total_sell_pnl,
+      updated_at = excluded.updated_at
+  `).bind(
+    rec.symbol, rec.setup_type, rec.regime, rec.session, rec.timeframe,
+    buyTrades, buyWins, buyLosses, buyFlats, buyRate,
+    sellTrades, sellWins, sellLosses, sellFlats, sellRate,
+    directionBiasScore, sampleSize, confidenceInRate,
+    avgBuyPnl, avgSellPnl, totalBuyPnl, totalSellPnl, Date.now()
+  ).run();
+}
+
+async function computeDirectionRate(db, query) {
+  const candidates = await fetchCandidates(db, query);
+  const chosen = chooseBestCandidate(candidates, query);
+
+  const buyRate = chosen ? num(chosen.buy_rate) : 50;
+  const sellRate = chosen ? num(chosen.sell_rate) : 50;
+  const sampleSize = chosen ? int(chosen.sample_size) : 0;
+  const confidenceInRate = chosen ? num(chosen.confidence_in_rate) : 0.15;
+  const directionBiasScore = chosen ? num(chosen.direction_bias_score) : 0;
+
+  return {
+    symbol: query.symbol,
+    setup_type: query.setup_type || null,
+    regime: query.regime || null,
+    session: query.session || null,
+    timeframe: query.timeframe || null,
+    buy_rate: round(buyRate, 2),
+    sell_rate: round(sellRate, 2),
+    direction_bias_score: round(directionBiasScore, 2),
+    sample_size: sampleSize,
+    confidence_in_rate: round(confidenceInRate, 4),
+    selected_scope: chosen ? {
+      symbol: chosen.symbol,
+      setup_type: chosen.setup_type,
+      regime: chosen.regime,
+      session: chosen.session,
+      timeframe: chosen.timeframe,
+      match_level: chosen.match_level
+    } : null,
+    fallback_used: !chosen,
+    recommendation: directionBiasScore >= 8 ? 'BUY_BIAS' : directionBiasScore <= -8 ? 'SELL_BIAS' : 'NEUTRAL'
+  };
+}
+
+async function fetchCandidates(db, query) {
+  const rows = await db.prepare(`
+    SELECT * FROM direction_probability_stats
+    WHERE symbol = ?
+      AND (? = '' OR setup_type = ? OR setup_type = 'UNKNOWN')
+      AND (? = '' OR regime = ? OR regime = 'UNKNOWN')
+      AND (? = '' OR session = ? OR session = 'UNKNOWN')
+      AND (? = '' OR timeframe = ? OR timeframe = 'UNKNOWN')
+  `).bind(
+    query.symbol,
+    query.setup_type || '', query.setup_type || '',
+    query.regime || '', query.regime || '',
+    query.session || '', query.session || '',
+    query.timeframe || '', query.timeframe || ''
+  ).all();
+  return (rows.results || []).map(r => ({ ...r, match_level: matchLevel(r, query) }));
+}
+
+function chooseBestCandidate(rows, query) {
+  if (!rows.length) return null;
+  return rows.sort((a, b) => {
+    if (b.match_level !== a.match_level) return b.match_level - a.match_level;
+    if (num(b.confidence_in_rate) !== num(a.confidence_in_rate)) return num(b.confidence_in_rate) - num(a.confidence_in_rate);
+    return int(b.sample_size) - int(a.sample_size);
+  })[0];
+}
+
+function matchLevel(r, q) {
+  let score = 0;
+  if (txt(r.setup_type) === txt(q.setup_type) && q.setup_type) score += 4;
+  else if (txt(r.setup_type) === 'UNKNOWN') score += 1;
+  if (txt(r.regime) === txt(q.regime) && q.regime) score += 3;
+  else if (txt(r.regime) === 'UNKNOWN') score += 1;
+  if (txt(r.session) === txt(q.session) && q.session) score += 2;
+  else if (txt(r.session) === 'UNKNOWN') score += 1;
+  if (txt(r.timeframe) === txt(q.timeframe) && q.timeframe) score += 2;
+  else if (txt(r.timeframe) === 'UNKNOWN') score += 1;
+  return score;
+}
+
+function smoothedRate(wins, trades) {
+  const w = num(wins);
+  const t = num(trades);
+  if (t <= 0) return 50;
+  return round(((w + 1) / (t + 2)) * 100, 2);
+}
+
+function deriveDirectionBias(buyRate, sellRate, buyTrades, sellTrades, avgBuyPnl, avgSellPnl) {
+  const raw = num(buyRate) - num(sellRate);
+  const sampleAdj = Math.min(1, (num(buyTrades) + num(sellTrades)) / 20);
+  const pnlAdj = clamp((num(avgBuyPnl) - num(avgSellPnl)) * 2, -6, 6);
+  return round((raw * sampleAdj) + pnlAdj, 2);
+}
+
+function deriveConfidenceInRate(sampleSize, buyTrades, sellTrades, buyRate, sellRate) {
+  const sizeScore = clamp(num(sampleSize) / 40, 0, 1);
+  const balance = 1 - (Math.abs(num(buyTrades) - num(sellTrades)) / Math.max(1, num(sampleSize)));
+  const separation = Math.min(1, Math.abs(num(buyRate) - num(sellRate)) / 25);
+  return round(clamp((sizeScore * 0.55) + (balance * 0.2) + (separation * 0.25), 0.05, 0.99), 4);
+}
+
+function expectancyScore(winratePct, avgWin, avgLoss, avgPnl) {
+  const aw = Math.abs(num(avgWin));
+  const al = Math.abs(num(avgLoss));
+  if (aw === 0 && al === 0) return round(avgPnl > 0 ? 0.55 : 0.2, 4);
+  const wr = num(winratePct) / 100;
+  const lossRate = 1 - wr;
+  return round((wr * aw) - (lossRate * al), 4);
+}
+
+function clampInt(v, fallback, min, max) {
+  const n = parseInt(v, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function int(v) {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function txt(v) {
+  return String(v || '').trim().toUpperCase();
+}
+
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, num(v)));
+}
+
+function round(n, d = 2) {
+  const p = 10 ** d;
+  return Math.round((Number(n) + Number.EPSILON) * p) / p;
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' }
+  });
+}

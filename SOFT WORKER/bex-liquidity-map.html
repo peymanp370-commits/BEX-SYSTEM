@@ -1,0 +1,220 @@
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    try {
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-liquidity-map",
+          now: Date.now(),
+          hasDB: !!env.DB,
+          hasCANDLES: !!env.CANDLES
+        });
+      }
+
+      if (url.pathname === "/run") {
+        const symbol = (url.searchParams.get("symbol") || "XAUUSD").toUpperCase().trim();
+
+        const candles = await fetchCandles(env, symbol);
+        const events = detectLiquidity(symbol, candles);
+        const now = Date.now();
+
+        if (env.DB) {
+          for (const e of events) {
+            const exists = await env.DB.prepare(`
+              SELECT id
+              FROM liquidity_events
+              WHERE symbol = ?
+                AND type = ?
+                AND price = ?
+                AND ABS(created_at - ?) < 60000
+              LIMIT 1
+            `).bind(
+              symbol,
+              e.type,
+              e.price,
+              now
+            ).first();
+
+            if (!exists) {
+              await env.DB.prepare(`
+                INSERT INTO liquidity_events
+                (symbol, type, price, strength, created_at)
+                VALUES (?, ?, ?, ?, ?)
+              `).bind(
+                symbol,
+                e.type,
+                e.price,
+                e.strength,
+                now
+              ).run();
+            }
+          }
+        }
+
+        const risk = summarizeLiquidityRisk(events);
+
+        return json({
+          ok: true,
+          symbol,
+          risk: risk.risk,
+          liquidity_risk: risk.risk,
+          notes: risk.notes,
+          count: events.length,
+          events
+        });
+      }
+
+      if (url.pathname === "/latest") {
+        if (!env.DB) {
+          return json({
+            ok: false,
+            error: "DB binding missing"
+          }, 500);
+        }
+
+        const symbol = (url.searchParams.get("symbol") || "").toUpperCase().trim();
+
+        let stmt;
+        if (symbol) {
+          stmt = env.DB.prepare(`
+            SELECT *
+            FROM liquidity_events
+            WHERE symbol = ?
+            ORDER BY created_at DESC
+            LIMIT 20
+          `).bind(symbol);
+        } else {
+          stmt = env.DB.prepare(`
+            SELECT *
+            FROM liquidity_events
+            ORDER BY created_at DESC
+            LIMIT 20
+          `);
+        }
+
+        const rows = await stmt.all();
+
+        return json({
+          ok: true,
+          symbol: symbol || null,
+          events: rows.results || [],
+          latestEvent: (rows.results || [])[0] || null
+        });
+      }
+
+      return json({
+        ok: false,
+        error: "Not found",
+        path: url.pathname,
+        endpoints: ["/health", "/run", "/latest"]
+      }, 404);
+    } catch (err) {
+      return json({
+        ok: false,
+        error: err?.message || String(err)
+      }, 500);
+    }
+  }
+};
+
+async function fetchCandles(env, symbol) {
+  if (!env.CANDLES || typeof env.CANDLES.fetch !== "function") {
+    throw new Error("CANDLES binding missing");
+  }
+
+  const r = await env.CANDLES.fetch(
+    new Request(
+      `https://internal/candles?symbol=${encodeURIComponent(symbol)}&tf=1m&limit=50`,
+      { headers: { accept: "application/json" } }
+    )
+  );
+
+  const data = await r.json();
+  return Array.isArray(data.candles) ? data.candles : [];
+}
+
+function detectLiquidity(symbol, candles) {
+  const events = [];
+
+  if (!Array.isArray(candles) || candles.length < 21) return events;
+
+  const lastBar = candles[candles.length - 1];
+  const reference = candles.slice(-21, -1);
+
+  const highs = reference.map(c => Number(c.h ?? c.high)).filter(Number.isFinite);
+  const lows = reference.map(c => Number(c.l ?? c.low)).filter(Number.isFinite);
+
+  const lastHigh = Number(lastBar.h ?? lastBar.high);
+  const lastLow = Number(lastBar.l ?? lastBar.low);
+  const lastClose = Number(lastBar.c ?? lastBar.close);
+
+  if (!highs.length || !lows.length) return events;
+  if (!Number.isFinite(lastHigh) || !Number.isFinite(lastLow) || !Number.isFinite(lastClose) || lastClose <= 0) {
+    return events;
+  }
+
+  const recentHigh = Math.max(...highs);
+  const recentLow = Math.min(...lows);
+
+  const highSweepPct = ((lastHigh - recentHigh) / lastClose) * 100;
+  const lowSweepPct = ((recentLow - lastLow) / lastClose) * 100;
+
+  if (lastHigh > recentHigh && highSweepPct >= 0.03) {
+    events.push({
+      type: "STOP_HUNT_HIGH",
+      price: round(lastHigh, 4),
+      strength: round(Math.min(1, 0.6 + highSweepPct * 5), 4)
+    });
+  }
+
+  if (lastLow < recentLow && lowSweepPct >= 0.03) {
+    events.push({
+      type: "STOP_HUNT_LOW",
+      price: round(lastLow, 4),
+      strength: round(Math.min(1, 0.6 + lowSweepPct * 5), 4)
+    });
+  }
+
+  return events;
+}
+
+function summarizeLiquidityRisk(events) {
+  if (!Array.isArray(events) || !events.length) {
+    return {
+      risk: "NORMAL",
+      notes: ["no_major_liquidity_event"]
+    };
+  }
+
+  const maxStrength = Math.max(...events.map(e => Number(e.strength || 0)));
+  const types = events.map(e => e.type);
+
+  if (maxStrength >= 0.9) {
+    return {
+      risk: "HIGH",
+      notes: ["strong_liquidity_event_detected", ...types]
+    };
+  }
+
+  return {
+    risk: "ELEVATED",
+    notes: ["moderate_liquidity_event_detected", ...types]
+  };
+}
+
+function round(n, d = 4) {
+  const p = 10 ** d;
+  return Math.round(Number(n) * p) / p;
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store"
+    }
+  });
+}

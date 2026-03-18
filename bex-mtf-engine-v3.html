@@ -1,0 +1,584 @@
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url)
+
+    if (url.pathname === "/health") {
+      return json({
+        ok: true,
+        worker: "bex-mtf-engine",
+        now: Date.now(),
+        mode: "setup-aware",
+        has_CANDLES_service_binding: !!env.CANDLES,
+        supported_setups: [
+          "TREND_PULLBACK",
+          "BREAKOUT_CONTINUATION",
+          "REVERSAL_EXHAUSTION"
+        ]
+      })
+    }
+
+    if (url.pathname === "/confirm" || url.pathname === "/run") {
+      const symbol = (url.searchParams.get("symbol") || "XAUUSD").toUpperCase()
+      const setup = normalizeSetup(url.searchParams.get("setup") || "TREND_PULLBACK")
+      const side = normalizeSide(url.searchParams.get("side") || "BUY")
+
+      if (!setup) return json({ ok: false, error: "Invalid setup" }, 400)
+      if (!side) return json({ ok: false, error: "Invalid side" }, 400)
+
+      try {
+        const result = await confirmSetup(env, symbol, setup, side)
+        return json(result)
+      } catch (err) {
+        return json({
+          ok: false,
+          symbol,
+          setup,
+          side,
+          error: err?.message || "MTF confirmation failed"
+        }, 500)
+      }
+    }
+
+    return json({
+      ok: true,
+      endpoints: [
+        "/health",
+        "/confirm?symbol=XAUUSD&setup=TREND_PULLBACK&side=BUY",
+        "/run?symbol=XAGUSD&setup=BREAKOUT_CONTINUATION&side=SELL"
+      ]
+    })
+  }
+}
+
+const SETUP_TREND_PULLBACK = "TREND_PULLBACK"
+const SETUP_BREAKOUT_CONTINUATION = "BREAKOUT_CONTINUATION"
+const SETUP_REVERSAL_EXHAUSTION = "REVERSAL_EXHAUSTION"
+
+async function confirmSetup(env, symbol, setup, side) {
+  const [m1, m5, m15] = await Promise.all([
+    fetchCandles(env, symbol, "1m", 60),
+    fetchCandles(env, symbol, "5m", 60),
+    fetchCandles(env, symbol, "15m", 80)
+  ])
+
+  if (m1.length < 20 || m5.length < 20 || m15.length < 30) {
+    return {
+      ok: false,
+      symbol,
+      setup,
+      side,
+      error: "Not enough candle history for MTF confirmation",
+      debug: {
+        need: { m1: 20, m5: 20, m15: 30 },
+        have: { m1: m1.length, m5: m5.length, m15: m15.length }
+      }
+    }
+  }
+
+  const frames = {
+    "1m": analyzeFrame(m1, side),
+    "5m": analyzeFrame(m5, side),
+    "15m": analyzeFrame(m15, side)
+  }
+
+  const decision =
+    setup === SETUP_TREND_PULLBACK
+      ? confirmTrendPullback(frames, side)
+      : setup === SETUP_BREAKOUT_CONTINUATION
+      ? confirmBreakoutContinuation(frames, side)
+      : confirmReversalExhaustion(frames, side)
+
+  return {
+    ok: true,
+    symbol,
+    setup,
+    side,
+    mtf_state: decision.mtf_state,
+    mtf_score: decision.mtf_score,
+    timing_state: decision.timing_state,
+    frames: decision.frames,
+    notes: decision.notes,
+    version: "v6-advisory-timing-state"
+  }
+}
+
+function confirmTrendPullback(frames, side) {
+  const f15 = trendFrameState(frames["15m"], side)
+  const f5 = pullbackFrameState(frames["5m"], side)
+  const f1 = timingFrameState(frames["1m"], side)
+
+  const score = clamp(
+    Math.round(f15.score * 0.5 + f5.score * 0.35 + f1.score * 0.15),
+    0,
+    100
+  )
+
+  const status =
+    f15.score >= 70 && f5.score >= 60 && score >= 68
+      ? "aligned"
+      : f15.score >= 55 && f5.score >= 45 && score >= 52
+      ? "mixed"
+      : "weak"
+
+  return {
+    mtf_state: status,
+    timing_state: f1.state,
+    mtf_score: score,
+    frames: {
+      "1m": f1,
+      "5m": f5,
+      "15m": f15
+    },
+    notes: [
+      "15m structure is primary",
+      "5m reclaim quality matters most after structure",
+      "1m is timing only"
+    ]
+  }
+}
+
+function confirmBreakoutContinuation(frames, side) {
+  const f15 = contextFrameState(frames["15m"], side)
+  const f5 = breakoutFrameState(frames["5m"], side)
+  const f1 = followThroughFrameState(frames["1m"], side)
+
+  const score = clamp(
+    Math.round(f15.score * 0.25 + f5.score * 0.45 + f1.score * 0.30),
+    0,
+    100
+  )
+
+  const status =
+    f5.score >= 70 && f1.score >= 60 && score >= 66
+      ? "aligned"
+      : f5.score >= 55 && score >= 50
+      ? "mixed"
+      : "weak"
+
+  return {
+    mtf_state: status,
+    timing_state: f1.state,
+    mtf_score: score,
+    frames: {
+      "1m": f1,
+      "5m": f5,
+      "15m": f15
+    },
+    notes: [
+      "5m breakout confirmation carries the most weight",
+      "1m must show follow-through or at least no fast failure",
+      "15m is context, not the trigger"
+    ]
+  }
+}
+
+function confirmReversalExhaustion(frames, side) {
+  const f15 = reversalContextFrameState(frames["15m"], side)
+  const f5 = reclaimFrameState(frames["5m"], side)
+  const f1 = rejectionFrameState(frames["1m"], side)
+
+  const score = clamp(
+    Math.round(f15.score * 0.35 + f5.score * 0.35 + f1.score * 0.30),
+    0,
+    100
+  )
+
+  const status =
+    f5.score >= 62 && f1.score >= 55 && score >= 60
+      ? "aligned"
+      : f5.score >= 42 && score >= 42
+      ? "mixed"
+      : "weak"
+
+  return {
+    mtf_state: status,
+    timing_state: f1.state,
+    mtf_score: score,
+    frames: {
+      "1m": f1,
+      "5m": f5,
+      "15m": f15
+    },
+    notes: [
+      "15m should not be a strong trend against the reversal",
+      "5m reclaim is the core reversal confirmation",
+      "1m rejection / failure push is timing confirmation"
+    ]
+  }
+}
+
+function trendFrameState(frame, side) {
+  let score = 0
+  const aligned = side === "BUY" ? frame.stackUp : frame.stackDown
+  const trend = side === "BUY" ? frame.trendUp : frame.trendDown
+
+  if (aligned) score += 40
+  if (trend) score += 25
+  if (frame.momentumAligned) score += 20
+  if (frame.closeBeyondFast) score += 10
+  if (frame.rsiSupportive) score += 5
+
+  return {
+    state: trend ? "trend_aligned" : "trend_weak",
+    score: clamp(Math.round(score), 0, 100),
+    summary: {
+      stackUp: frame.stackUp,
+      stackDown: frame.stackDown,
+      trendUp: frame.trendUp,
+      trendDown: frame.trendDown,
+      momentumAligned: frame.momentumAligned,
+      rsi: round(frame.rsi, 2)
+    }
+  }
+}
+
+function pullbackFrameState(frame, side) {
+  let score = 0
+  const inValue = side === "BUY" ? frame.pullbackLongZone : frame.pullbackShortZone
+  const reclaim = side === "BUY" ? frame.closeAboveMid : frame.closeBelowMid
+
+  if (inValue) score += 35
+  if (reclaim) score += 30
+  if (frame.responseCandle) score += 20
+  if (frame.momentumAligned) score += 15
+
+  return {
+    state: reclaim ? "reclaim_confirmed" : inValue ? "value_touched" : "pullback_missing",
+    score: clamp(Math.round(score), 0, 100),
+    summary: {
+      pullbackLongZone: frame.pullbackLongZone,
+      pullbackShortZone: frame.pullbackShortZone,
+      closeAboveMid: frame.closeAboveMid,
+      closeBelowMid: frame.closeBelowMid,
+      responseCandle: frame.responseCandle
+    }
+  }
+}
+
+function timingFrameState(frame, side) {
+  let score = 0
+  if (frame.momentumAligned) score += 35
+  if (side === "BUY" ? frame.closeAboveFast : frame.closeBelowFast) score += 30
+  if (frame.responseCandle) score += 20
+  if (frame.bodyRatio >= 0.4) score += 15
+
+  return {
+    state: score >= 60 ? "timing_ok" : score >= 40 ? "timing_mixed" : "timing_weak",
+    score: clamp(Math.round(score), 0, 100),
+    summary: {
+      closeAboveFast: frame.closeAboveFast,
+      closeBelowFast: frame.closeBelowFast,
+      momentumAligned: frame.momentumAligned,
+      responseCandle: frame.responseCandle
+    }
+  }
+}
+
+function contextFrameState(frame, side) {
+  let score = 0
+  if (side === "BUY" ? frame.closeAboveMid : frame.closeBelowMid) score += 30
+  if (frame.momentumAligned) score += 30
+  if (side === "BUY" ? frame.trendUp : frame.trendDown) score += 25
+  if (frame.bodyRatio >= 0.45) score += 15
+
+  return {
+    state: score >= 60 ? "context_supportive" : "context_mixed",
+    score: clamp(Math.round(score), 0, 100),
+    summary: {
+      trendUp: frame.trendUp,
+      trendDown: frame.trendDown,
+      closeAboveMid: frame.closeAboveMid,
+      closeBelowMid: frame.closeBelowMid,
+      momentumAligned: frame.momentumAligned
+    }
+  }
+}
+
+function breakoutFrameState(frame, side) {
+  let score = 0
+  if (frame.breakoutSide === side) score += 45
+  if (frame.bodyRatio >= 0.5) score += 20
+  if (frame.closeNearExtremes) score += 20
+  if (frame.momentumAligned) score += 15
+
+  return {
+    state: frame.breakoutSide === side ? "breakout_confirmed" : "breakout_missing",
+    score: clamp(Math.round(score), 0, 100),
+    summary: {
+      breakoutSide: frame.breakoutSide,
+      bodyRatio: round(frame.bodyRatio, 4),
+      closeNearExtremes: frame.closeNearExtremes,
+      momentumAligned: frame.momentumAligned
+    }
+  }
+}
+
+function followThroughFrameState(frame, side) {
+  let score = 0
+  if (frame.momentumAligned) score += 35
+  if (side === "BUY" ? frame.closeAboveFast : frame.closeBelowFast) score += 25
+  if (frame.noImmediateFailure) score += 25
+  if (frame.responseCandle) score += 15
+
+  return {
+    state: score >= 60 ? "followthrough_ok" : score >= 40 ? "followthrough_mixed" : "followthrough_weak",
+    score: clamp(Math.round(score), 0, 100),
+    summary: {
+      closeAboveFast: frame.closeAboveFast,
+      closeBelowFast: frame.closeBelowFast,
+      noImmediateFailure: frame.noImmediateFailure,
+      responseCandle: frame.responseCandle
+    }
+  }
+}
+
+function reversalContextFrameState(frame, side) {
+  let score = 0
+  const oppositeTrend = side === "BUY" ? frame.trendDown : frame.trendUp
+  const neutralEnough = !(side === "BUY" ? frame.trendUp : frame.trendDown)
+
+  if (neutralEnough) score += 30
+  if (oppositeTrend) score += 20
+  if (frame.rsiExtremeAgainstSide) score += 25
+  if (frame.stretchFromMid) score += 25
+
+  return {
+    state: score >= 60 ? "reversal_context_ok" : "reversal_context_mixed",
+    score: clamp(Math.round(score), 0, 100),
+    summary: {
+      trendUp: frame.trendUp,
+      trendDown: frame.trendDown,
+      rsiExtremeAgainstSide: frame.rsiExtremeAgainstSide,
+      stretchFromMid: frame.stretchFromMid
+    }
+  }
+}
+
+function reclaimFrameState(frame, side) {
+  let score = 0
+  if (side === "BUY" ? frame.closeAboveMid : frame.closeBelowMid) score += 40
+  if (frame.responseCandle) score += 25
+  if (frame.momentumAgainstPriorMove) score += 20
+  if (frame.bodyRatio >= 0.35) score += 15
+
+  return {
+    state: side === "BUY" ? (frame.closeAboveMid ? "reclaim_confirmed" : "reclaim_missing") : (frame.closeBelowMid ? "reclaim_confirmed" : "reclaim_missing"),
+    score: clamp(Math.round(score), 0, 100),
+    summary: {
+      closeAboveMid: frame.closeAboveMid,
+      closeBelowMid: frame.closeBelowMid,
+      responseCandle: frame.responseCandle,
+      momentumAgainstPriorMove: frame.momentumAgainstPriorMove
+    }
+  }
+}
+
+function rejectionFrameState(frame, side) {
+  let score = 0
+  if (frame.rejectionForSide) score += 40
+  if (frame.responseCandle) score += 25
+  if (frame.momentumAgainstPriorMove) score += 20
+  if (side === "BUY" ? frame.closeAboveFast : frame.closeBelowFast) score += 15
+
+  return {
+    state: frame.rejectionForSide ? "rejection_seen" : "rejection_missing",
+    score: clamp(Math.round(score), 0, 100),
+    summary: {
+      rejectionForSide: frame.rejectionForSide,
+      responseCandle: frame.responseCandle,
+      momentumAgainstPriorMove: frame.momentumAgainstPriorMove,
+      closeAboveFast: frame.closeAboveFast,
+      closeBelowFast: frame.closeBelowFast
+    }
+  }
+}
+
+function analyzeFrame(candles, side) {
+  const closes = candles.map(x => closeOf(x))
+  const highs = candles.map(x => highOf(x))
+  const lows = candles.map(x => lowOf(x))
+  const lastBar = candles[candles.length - 1]
+  const prev = candles[candles.length - 2]
+
+  const e9 = ema(closes.slice(-40), 9)
+  const e20 = ema(closes.slice(-60), 20)
+  const r = rsi(closes.slice(-50), 14)
+  const s6 = slope(closes.slice(-7))
+  const s10 = slope(closes.slice(-11))
+
+  const close = closeOf(lastBar)
+  const open = openOf(lastBar)
+  const high = highOf(lastBar)
+  const low = lowOf(lastBar)
+  const rng = Math.max(0.0000001, high - low)
+  const body = Math.abs(close - open)
+  const bodyRatio = body / rng
+
+  const last6High = Math.max(...highs.slice(-7, -1))
+  const last6Low = Math.min(...lows.slice(-7, -1))
+  const closeNearExtremes = side === "BUY" ? (high - close) <= rng * 0.35 : (close - low) <= rng * 0.35
+
+  const stackUp = close > e9 && e9 > e20
+  const stackDown = close < e9 && e9 < e20
+  const trendUp = stackUp && s10 > 0
+  const trendDown = stackDown && s10 < 0
+  const momentumAligned = side === "BUY" ? s6 > 0 && s10 > 0 : s6 < 0 && s10 < 0
+
+  const closeAboveFast = close > e9
+  const closeBelowFast = close < e9
+  const closeAboveMid = close > e20
+  const closeBelowMid = close < e20
+
+  const probeIntoLongValue = low <= e20 * 1.0015 || low <= e9 * 1.0008
+  const probeIntoShortValue = high >= e20 * 0.9985 || high >= e9 * 0.9992
+  const bullishResponse = close > open && closeAboveMid && bodyRatio >= 0.3
+  const bearishResponse = close < open && closeBelowMid && bodyRatio >= 0.3
+  const closeRecoveredLong = closeAboveMid || closeAboveFast
+  const closeRecoveredShort = closeBelowMid || closeBelowFast
+  let pullbackLongZone = probeIntoLongValue && closeRecoveredLong && bullishResponse
+  let pullbackShortZone = probeIntoShortValue && closeRecoveredShort && bearishResponse
+  if (pullbackLongZone && pullbackShortZone) {
+    const longDistance = Math.min(Math.abs(low - e20), Math.abs(low - e9))
+    const shortDistance = Math.min(Math.abs(high - e20), Math.abs(high - e9))
+    if (closeAboveMid && !closeBelowMid) pullbackShortZone = false
+    else if (closeBelowMid && !closeAboveMid) pullbackLongZone = false
+    else if (bullishResponse && !bearishResponse) pullbackShortZone = false
+    else if (bearishResponse && !bullishResponse) pullbackLongZone = false
+    else if (longDistance <= shortDistance) pullbackShortZone = false
+    else pullbackLongZone = false
+  }
+  const responseCandle = side === "BUY" ? bullishResponse : bearishResponse
+
+  const breakoutUp = close > last6High && bodyRatio >= 0.45
+  const breakoutDown = close < last6Low && bodyRatio >= 0.45
+  const breakoutSide = breakoutUp ? "BUY" : breakoutDown ? "SELL" : null
+
+  const noImmediateFailure = side === "BUY" ? low >= Math.min(lowOf(prev), e9) * 0.998 : high <= Math.max(highOf(prev), e9) * 1.002
+
+  const rsiSupportive = side === "BUY" ? r >= 48 && r <= 72 : r <= 52 && r >= 28
+  const rsiExtremeAgainstSide = side === "BUY" ? r <= 38 : r >= 62
+  const midStretch = Math.abs(close - e20) / Math.max(Math.abs(e20), 0.0000001)
+  const stretchFromMid = midStretch >= 0.004
+
+  const momentumAgainstPriorMove = side === "BUY" ? s6 > 0 : s6 < 0
+  const lowerWick = Math.min(open, close) - low
+  const upperWick = high - Math.max(open, close)
+  const rejectionForSide = side === "BUY" ? lowerWick > body * 0.8 && closeAboveFast : upperWick > body * 0.8 && closeBelowFast
+
+  return {
+    e9,
+    e20,
+    rsi: r,
+    bodyRatio,
+    stackUp,
+    stackDown,
+    trendUp,
+    trendDown,
+    momentumAligned,
+    closeAboveFast,
+    closeBelowFast,
+    closeAboveMid,
+    closeBelowMid,
+    probeIntoLongValue,
+    probeIntoShortValue,
+    pullbackLongZone,
+    pullbackShortZone,
+    responseCandle,
+    breakoutSide,
+    closeNearExtremes,
+    noImmediateFailure,
+    rsiSupportive,
+    rsiExtremeAgainstSide,
+    stretchFromMid,
+    momentumAgainstPriorMove,
+    rejectionForSide
+  }
+}
+
+async function fetchCandles(env, symbol, tf, limit) {
+  if (!env.CANDLES) throw new Error("Missing CANDLES service binding")
+
+  const res = await env.CANDLES.fetch(
+    `https://internal/candles?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(tf)}&limit=${limit}`
+  )
+
+  if (!res.ok) {
+    throw new Error(`Candles fetch failed for ${symbol} ${tf}: ${res.status}`)
+  }
+
+  const data = await res.json()
+  return Array.isArray(data?.candles) ? data.candles : []
+}
+
+function normalizeSetup(value) {
+  const v = String(value || "").trim().toUpperCase()
+  if ([SETUP_TREND_PULLBACK, SETUP_BREAKOUT_CONTINUATION, SETUP_REVERSAL_EXHAUSTION].includes(v)) return v
+  return null
+}
+
+function normalizeSide(value) {
+  const v = String(value || "").trim().toUpperCase()
+  if (v === "BUY" || v === "SELL") return v
+  return null
+}
+
+function closeOf(c) {
+  return Number(c?.c ?? c?.close ?? 0)
+}
+function openOf(c) {
+  return Number(c?.o ?? c?.open ?? closeOf(c))
+}
+function highOf(c) {
+  return Number(c?.h ?? c?.high ?? Math.max(openOf(c), closeOf(c)))
+}
+function lowOf(c) {
+  return Number(c?.l ?? c?.low ?? Math.min(openOf(c), closeOf(c)))
+}
+
+function ema(values, period) {
+  if (!Array.isArray(values) || values.length < period) return values[values.length - 1] || 0
+  const k = 2 / (period + 1)
+  let out = avg(values.slice(0, period))
+  for (let i = period; i < values.length; i++) out = values[i] * k + out * (1 - k)
+  return out
+}
+
+function rsi(values, period = 14) {
+  if (!Array.isArray(values) || values.length < period + 1) return 50
+  let gains = 0
+  let losses = 0
+  for (let i = values.length - period; i < values.length; i++) {
+    const diff = values[i] - values[i - 1]
+    if (diff >= 0) gains += diff
+    else losses += Math.abs(diff)
+  }
+  if (losses === 0) return 100
+  const rs = gains / losses
+  return 100 - 100 / (1 + rs)
+}
+
+function slope(values) {
+  if (!Array.isArray(values) || values.length < 2) return 0
+  return values[values.length - 1] - values[0]
+}
+
+function avg(values) {
+  if (!Array.isArray(values) || !values.length) return 0
+  return values.reduce((a, b) => a + b, 0) / values.length
+}
+
+function clamp(n, min, max) {
+  return Math.min(max, Math.max(min, n))
+}
+
+function round(n, d = 4) {
+  const p = Math.pow(10, d)
+  return Math.round((Number(n) || 0) * p) / p
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { "content-type": "application/json" }
+  })
+}

@@ -1,0 +1,496 @@
+<script type="module">
+const DEFAULT_MIN_CONFIDENCE = 45;
+const DEFAULT_XAG_MIN_CONFIDENCE = 38;
+const DEFAULT_MIN_RR = 1.15;
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    try {
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: corsHeaders() });
+      }
+
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-execution-guard",
+          version: "v7.4.1-learning-integrated-soft",
+          now: Date.now(),
+          hasDB: !!env.DB,
+          hasSIGNAL_ENGINE: !!env.SIGNAL_ENGINE,
+          hasPROBABILITY: !!env.PROBABILITY,
+          hasADAPTATION: !!env.ADAPTATION,
+          hasREGIME: !!env.REGIME,
+          hasVOLATILITY: !!env.VOLATILITY,
+          hasLIQUIDITY: !!env.LIQUIDITY,
+          hasMACRO: !!env.MACRO,
+          hasSESSION: !!env.SESSION,
+          hasBRAIN: !!env.BRAIN,
+          min_confidence_default: getMinConfidence(env),
+          min_confidence_xag: getMinConfidenceForSymbol(env, "XAGUSD"),
+          min_rr: getMinRR(env),
+          policy: {
+            ai_mode: "advisory_only",
+            hard_blocking_context: false,
+            probability_max_shift: 5,
+            adaptation_max_shift: 3,
+            total_learning_cap: 8
+          },
+          endpoints: ["/health", "/check?symbol=XAUUSD", "/recent"]
+        });
+      }
+
+      if (url.pathname === "/check" || url.pathname === "/prepare") {
+        const symbol = normalizeSymbol(url.searchParams.get("symbol") || "XAUUSD");
+        const signalResult = await resolveSignal(request, env, symbol);
+        if (!signalResult.ok) {
+          return json({
+            ok: false,
+            allowed: false,
+            stage: "signal",
+            reason: signalResult.reason || "no_signal_candidate_found",
+            details: signalResult.details || null
+          }, signalResult.status || 400);
+        }
+
+        const signal = signalResult.signal;
+        const side = normalizeSide(signal.side);
+        const setupType = normalizeSetup(signal.setup_type || signal.type);
+        const entry = toNum(signal.entry ?? signal.reference_entry ?? signal?.setup_zone?.reference_entry);
+        const sl = toNum(signal.sl ?? signal.sl_reference);
+        const tp = toNum(signal.tp ?? signal.tp_reference);
+        const baseConfidence = clampNum(
+          toNum(signal.final_confidence ?? signal.confidence ?? signal.score ?? 50) ?? 50,
+          1,
+          100
+        );
+
+        const hardErrors = [];
+        if (!symbol) hardErrors.push("missing_symbol");
+        if (!side) hardErrors.push("missing_side");
+        if (!setupType) hardErrors.push("missing_setup_type");
+        if (!isFiniteNum(entry)) hardErrors.push("missing_entry");
+        if (!isFiniteNum(sl)) hardErrors.push("missing_sl");
+        if (!isFiniteNum(tp)) hardErrors.push("missing_tp");
+
+        const rr = calcRR(side, entry, sl, tp);
+        if (!isFiniteNum(rr)) hardErrors.push("invalid_rr");
+        if (isFiniteNum(rr) && rr < getMinRR(env)) hardErrors.push("rr_below_minimum");
+
+        const stale = isStale(signal);
+        if (stale.hardBlocked) hardErrors.push("signal_stale");
+
+        if (hardErrors.length) {
+          await storeDecision(env, {
+            symbol,
+            side,
+            signal_id: signal.signal_id || null,
+            status: "BLOCKED",
+            reason: hardErrors[0],
+            confidence: baseConfidence,
+            raw_json: JSON.stringify({ hardErrors, signal })
+          });
+          return json({
+            ok: false,
+            allowed: false,
+            stage: "execution_rules",
+            reason: hardErrors[0],
+            hard_errors: hardErrors,
+            base_confidence: baseConfidence,
+            rr
+          });
+        }
+
+        const minConfidence = getMinConfidenceForSymbol(env, symbol);
+
+        const probability = await fetchProbability(env, { symbol, setup_type: setupType, side, signal });
+        const adaptation = await fetchAdaptation(env, { symbol, setup_type: setupType, side, signal });
+        const context = await fetchSoftContext(env, { symbol, side, setupType });
+
+        const learning = applyLearningAdjustments({
+          baseConfidence,
+          probability,
+          adaptation,
+          context
+        });
+
+        const finalConfidence = learning.final_confidence;
+        const allowed = finalConfidence >= minConfidence;
+
+        const payload = {
+          ok: allowed,
+          allowed,
+          stage: "decision",
+          symbol,
+          side,
+          setup_type: setupType,
+          signal_id: signal.signal_id || null,
+          entry,
+          sl,
+          tp,
+          rr,
+          base_confidence: baseConfidence,
+          min_confidence: minConfidence,
+          final_confidence: finalConfidence,
+          learning,
+          context_notes: context.notes,
+          reason: allowed ? "allowed" : "confidence_below_threshold",
+          signal
+        };
+
+        await storeDecision(env, {
+          symbol,
+          side,
+          signal_id: signal.signal_id || null,
+          status: allowed ? "ALLOWED" : "BLOCKED",
+          reason: payload.reason,
+          confidence: finalConfidence,
+          raw_json: JSON.stringify(payload)
+        });
+
+        return json(payload);
+      }
+
+      if (url.pathname === "/recent") {
+        if (!env.DB) return json({ ok: true, items: [], note: "DB not configured" });
+        await ensureTables(env);
+        const limit = clampInt(url.searchParams.get("limit"), 20, 1, 100);
+        const rows = await env.DB.prepare(`
+          SELECT symbol, side, signal_id, status, reason, confidence, created_at
+          FROM guard_decisions
+          ORDER BY created_at DESC
+          LIMIT ?
+        `).bind(limit).all();
+        return json({ ok: true, count: rows.results?.length || 0, items: rows.results || [] });
+      }
+
+      return json({ ok: false, error: "Not found", path: url.pathname }, 404);
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+};
+
+async function resolveSignal(request, env, symbol) {
+  if (request.method === "POST") {
+    try {
+      const body = await request.json();
+      const direct = body?.signal || body?.candidate || body?.top_candidate || body;
+      if (direct && typeof direct === "object") {
+        return { ok: true, signal: direct };
+      }
+    } catch {}
+  }
+
+  if (env.SIGNAL_ENGINE && typeof env.SIGNAL_ENGINE.fetch === "function") {
+    try {
+      const r = await env.SIGNAL_ENGINE.fetch(`https://signal/run?symbol=${encodeURIComponent(symbol)}`);
+      const data = await safeJson(r);
+      const candidate = data?.top_candidate || (Array.isArray(data?.setup_candidates) ? data.setup_candidates[0] : null) || data?.signal || null;
+      if (candidate && typeof candidate === "object") return { ok: true, signal: candidate };
+      return { ok: false, reason: "no_signal_candidate_found", details: data, status: 200 };
+    } catch (err) {
+      return { ok: false, reason: "signal_engine_failed", details: err?.message || String(err), status: 500 };
+    }
+  }
+
+  return { ok: false, reason: "missing_signal_engine_binding", status: 400 };
+}
+
+async function fetchProbability(env, ctx) {
+  if (!env.PROBABILITY || typeof env.PROBABILITY.fetch !== "function") {
+    return { available: false, shift: 0, notes: ["probability_unavailable"] };
+  }
+
+  try {
+    const params = new URLSearchParams({
+      symbol: ctx.symbol,
+      setup_type: ctx.setup_type || "",
+      regime: "",
+      session: "",
+      timeframe: ""
+    });
+    const r = await env.PROBABILITY.fetch(`https://probability/rate?${params.toString()}`);
+    const data = await safeJson(r);
+
+    const sample = Number(data?.sample_size || 0);
+    const score = Number(data?.direction_bias_score ?? 0);
+    if (!Number.isFinite(sample) || sample < 20) {
+      return { available: true, shift: 0, sample_size: sample || 0, notes: ["probability_low_sample"] };
+    }
+
+    let shift = 0;
+    if (score >= 15) shift = 5;
+    else if (score >= 8) shift = 3;
+    else if (score >= 3) shift = 2;
+    else if (score <= -15) shift = -5;
+    else if (score <= -8) shift = -3;
+    else if (score <= -3) shift = -2;
+
+    return {
+      available: true,
+      shift,
+      sample_size: sample,
+      raw_score: score,
+      notes: [shift > 0 ? "probability_positive_bias" : shift < 0 ? "probability_negative_bias" : "probability_neutral"]
+    };
+  } catch (err) {
+    return { available: false, shift: 0, notes: ["probability_failed", String(err?.message || err)] };
+  }
+}
+
+async function fetchAdaptation(env, ctx) {
+  if (!env.ADAPTATION || typeof env.ADAPTATION.fetch !== "function") {
+    return { available: false, shift: 0, notes: ["adaptation_unavailable"] };
+  }
+
+  try {
+    const params = new URLSearchParams({
+      symbol: ctx.symbol,
+      setup: ctx.setup_type || ""
+    });
+    const r = await env.ADAPTATION.fetch(`https://adaptation/adapt?${params.toString()}`);
+    const data = await safeJson(r);
+
+    const total = Number(data?.stats?.total || data?.adjustment?.sample_size || 0);
+    const weight = Number(data?.adjustment?.weight || 1);
+
+    if (!Number.isFinite(total) || total < 20) {
+      return { available: true, shift: 0, sample_size: total || 0, notes: ["adaptation_low_sample"] };
+    }
+
+    let shift = 0;
+    if (weight >= 1.15) shift = 3;
+    else if (weight >= 1.05) shift = 2;
+    else if (weight <= 0.85) shift = -3;
+    else if (weight <= 0.95) shift = -2;
+
+    return {
+      available: true,
+      shift,
+      sample_size: total,
+      weight,
+      notes: [shift > 0 ? "adaptation_positive_weight" : shift < 0 ? "adaptation_soft_penalty" : "adaptation_neutral"]
+    };
+  } catch (err) {
+    return { available: false, shift: 0, notes: ["adaptation_failed", String(err?.message || err)] };
+  }
+}
+
+async function fetchSoftContext(env, ctx) {
+  const notes = [];
+  let shift = 0;
+
+  const pull = async (bindingName, path, mapper) => {
+    const svc = env[bindingName];
+    if (!svc || typeof svc.fetch !== "function") return;
+    try {
+      const r = await svc.fetch(`https://service${path}`);
+      const data = await safeJson(r);
+      const out = mapper(data);
+      shift += out.shift;
+      if (out.note) notes.push(out.note);
+    } catch {}
+  };
+
+  await pull("VOLATILITY", `/run?symbol=${encodeURIComponent(ctx.symbol)}`, (data) => {
+    const state = String(data?.state || data?.volatility_state || "").toUpperCase();
+    if (state === "LOW") return { shift: -1, note: "volatility_low_soft_penalty" };
+    if (state === "HIGH") return { shift: 1, note: "volatility_high_soft_boost" };
+    return { shift: 0, note: "volatility_neutral" };
+  });
+
+  await pull("SESSION", `/run?symbol=${encodeURIComponent(ctx.symbol)}`, (data) => {
+    const adj = Number(data?.confidence_adjustment || 0);
+    if (adj > 0) return { shift: 1, note: "session_positive_bias" };
+    if (adj < 0) return { shift: -1, note: "session_soft_penalty" };
+    return { shift: 0, note: "session_neutral" };
+  });
+
+  await pull("MACRO", `/run?symbol=${encodeURIComponent(ctx.symbol)}`, (data) => {
+    const bias = String(data?.bias || data?.macro_bias || "NEUTRAL").toUpperCase();
+    if (bias === "SUPPORTIVE_BULLISH" || bias === "BULLISH") return { shift: 1, note: "macro_supportive" };
+    if (bias === "HEADWIND_BEARISH" || bias === "BEARISH") return { shift: -1, note: "macro_headwind" };
+    return { shift: 0, note: "macro_neutral" };
+  });
+
+  await pull("REGIME", `/run?symbol=${encodeURIComponent(ctx.symbol)}&tf=15m&limit=80`, (data) => {
+    const regime = String(data?.regime || "").toUpperCase();
+    if (regime === "TREND" || regime === "BREAKOUT") return { shift: 1, note: "regime_supportive" };
+    if (regime === "RANGE") return { shift: -1, note: "regime_soft_caution" };
+    return { shift: 0, note: "regime_neutral" };
+  });
+
+  await pull("LIQUIDITY", `/run?symbol=${encodeURIComponent(ctx.symbol)}`, (data) => {
+    const risk = String(data?.risk || data?.liquidity_risk || "").toUpperCase();
+    if (risk === "HIGH") return { shift: -1, note: "liquidity_high_risk_soft_penalty" };
+    return { shift: 0, note: "liquidity_neutral" };
+  });
+
+  return { shift: clampNum(shift, -3, 3), notes };
+}
+
+function applyLearningAdjustments({ baseConfidence, probability, adaptation, context }) {
+  const pShift = clampNum(Number(probability?.shift || 0), -5, 5);
+  const aShift = clampNum(Number(adaptation?.shift || 0), -3, 3);
+  const cShift = clampNum(Number(context?.shift || 0), -3, 3);
+  const totalShift = clampNum(pShift + aShift + cShift, -8, 8);
+  const finalConfidence = clampNum(baseConfidence + totalShift, 1, 100);
+
+  return {
+    base_confidence: baseConfidence,
+    probability_shift: pShift,
+    adaptation_shift: aShift,
+    context_shift: cShift,
+    total_shift: totalShift,
+    final_confidence: finalConfidence,
+    notes: [
+      ...(probability?.notes || []),
+      ...(adaptation?.notes || []),
+      ...(context?.notes || [])
+    ]
+  };
+}
+
+async function ensureTables(env) {
+  if (!env.DB) return;
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS guard_decisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT,
+      side TEXT,
+      signal_id TEXT,
+      status TEXT,
+      reason TEXT,
+      confidence REAL,
+      raw_json TEXT,
+      created_at INTEGER
+    )
+  `).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_guard_decisions_created_at ON guard_decisions(created_at DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_guard_decisions_signal_id ON guard_decisions(signal_id)`).run();
+}
+
+async function storeDecision(env, row) {
+  if (!env.DB) return;
+  await ensureTables(env);
+  await env.DB.prepare(`
+    INSERT INTO guard_decisions (
+      symbol, side, signal_id, status, reason, confidence, raw_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    row.symbol || null,
+    row.side || null,
+    row.signal_id || null,
+    row.status || null,
+    row.reason || null,
+    isFiniteNum(row.confidence) ? row.confidence : null,
+    row.raw_json || null,
+    Date.now()
+  ).run();
+}
+
+function getMinConfidence(env) {
+  const v = Number(env.MIN_CONFIDENCE);
+  return Number.isFinite(v) ? v : DEFAULT_MIN_CONFIDENCE;
+}
+
+function getMinConfidenceForSymbol(env, symbol) {
+  const s = normalizeSymbol(symbol);
+  if (s === "XAGUSD") {
+    const v = Number(env.XAG_MIN_CONFIDENCE);
+    return Number.isFinite(v) ? v : DEFAULT_XAG_MIN_CONFIDENCE;
+  }
+  return getMinConfidence(env);
+}
+
+function getMinRR(env) {
+  const v = Number(env.MIN_RR);
+  return Number.isFinite(v) ? v : DEFAULT_MIN_RR;
+}
+
+function isStale(signal) {
+  const signalTs = Number(signal?.signal_ts ?? signal?.timestamp ?? 0);
+  const freshnessWindow = Number(signal?.freshness_window_ms ?? 5 * 60 * 1000);
+  if (!Number.isFinite(signalTs) || signalTs <= 0) return { hardBlocked: false, age_ms: null };
+  const age = Date.now() - signalTs;
+  return { hardBlocked: age > freshnessWindow, age_ms: age };
+}
+
+function calcRR(side, entry, sl, tp) {
+  if (!isFiniteNum(entry) || !isFiniteNum(sl) || !isFiniteNum(tp)) return null;
+  const risk = Math.abs(entry - sl);
+  const reward = Math.abs(tp - entry);
+  if (risk <= 0) return null;
+  if (normalizeSide(side) === "BUY" && !(tp > entry && sl < entry)) return null;
+  if (normalizeSide(side) === "SELL" && !(tp < entry && sl > entry)) return null;
+  return reward / risk;
+}
+
+async function safeJson(res) {
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+function normalizeSymbol(v) {
+  const s = String(v || "").trim().toUpperCase();
+  if (s === "XAU") return "XAUUSD";
+  if (s === "XAG") return "XAGUSD";
+  return s;
+}
+
+function normalizeSide(v) {
+  const s = String(v || "").trim().toUpperCase();
+  return s === "BUY" || s === "SELL" ? s : null;
+}
+
+function normalizeSetup(v) {
+  const s = String(v || "").trim().toUpperCase();
+  return s || null;
+}
+
+function toNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isFiniteNum(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function clampNum(v, min, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, n));
+}
+
+function clampInt(v, fallback, min, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Max-Age": "86400"
+  };
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...corsHeaders()
+    }
+  });
+}
+</script>

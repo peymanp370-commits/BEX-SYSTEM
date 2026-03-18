@@ -1,0 +1,415 @@
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8"
+    }
+  });
+}
+
+function nowTs() {
+  return Date.now();
+}
+
+function normalizeBaseUrl(baseUrl) {
+  if (!baseUrl || typeof baseUrl !== "string") return "";
+  let out = baseUrl.trim();
+  out = out.replace(/\/+$/, "");
+  out = out.replace(/\/health$/i, "");
+  return out;
+}
+
+function normalizeHealthPath(healthPath) {
+  if (!healthPath || typeof healthPath !== "string") return "/health";
+  let out = healthPath.trim();
+  if (!out.startsWith("/")) out = "/" + out;
+  return out || "/health";
+}
+
+function buildHealthUrl(baseUrl, healthPath) {
+  return `${normalizeBaseUrl(baseUrl)}${normalizeHealthPath(healthPath)}`;
+}
+
+function getBindingMap(env) {
+  return {
+    BEX_CANDLES: env.BEX_CANDLES,
+    BEX_SIGNAL_ENGINE: env.BEX_SIGNAL_ENGINE,
+    BEX_EXECUTION_GUARD: env.BEX_EXECUTION_GUARD,
+    BEX_POSITION_ENGINE: env.BEX_POSITION_ENGINE
+  };
+}
+
+async function safeParseResponse(res) {
+  let data = null;
+  let raw = null;
+
+  const contentType = res.headers.get("content-type") || "";
+
+  try {
+    if (contentType.includes("application/json")) {
+      data = await res.json();
+    } else {
+      raw = await res.text();
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        // keep raw
+      }
+    }
+  } catch {
+    try {
+      raw = await res.text();
+    } catch {
+      raw = null;
+    }
+  }
+
+  return { data, raw };
+}
+
+async function ensureTables(env) {
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS system_workers (
+      worker_key TEXT PRIMARY KEY,
+      worker_name TEXT NOT NULL,
+      base_url TEXT NOT NULL,
+      health_path TEXT NOT NULL DEFAULT '/health',
+      version TEXT,
+      kind TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      capabilities TEXT,
+      dependencies TEXT,
+      endpoints TEXT,
+      auto_discovered INTEGER NOT NULL DEFAULT 0,
+      auto_discovered_at INTEGER,
+      last_seen_at INTEGER,
+      last_health_status TEXT,
+      last_health_check INTEGER
+    )
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE INDEX IF NOT EXISTS idx_system_workers_enabled
+    ON system_workers(enabled)
+  `).run();
+
+  await env.DB.prepare(`
+    CREATE INDEX IF NOT EXISTS idx_system_workers_last_seen
+    ON system_workers(last_seen_at DESC)
+  `).run();
+}
+
+async function fetchViaBinding(binding, path) {
+  // service binding fetch works with any absolute URL shape; only path matters
+  const req = new Request(`https://service${path}`, { method: "GET" });
+  return binding.fetch(req);
+}
+
+async function checkWorker(env, workerRow) {
+  const startedAt = nowTs();
+
+  const workerKey = workerRow.worker_key;
+  const workerName = workerRow.worker_name;
+  const healthPath = normalizeHealthPath(workerRow.health_path);
+  const healthUrl = buildHealthUrl(workerRow.base_url, workerRow.health_path);
+  const bindingMap = getBindingMap(env);
+  const binding = bindingMap[workerKey] || null;
+
+  let routeUsed = "public_url";
+
+  try {
+    let res;
+
+    if (binding) {
+      routeUsed = "service_binding";
+      res = await fetchViaBinding(binding, healthPath);
+    } else {
+      res = await fetch(healthUrl, {
+        method: "GET",
+        cf: { cacheTtl: 0 }
+      });
+    }
+
+    const { data, raw } = await safeParseResponse(res);
+    const finishedAt = nowTs();
+
+    return {
+      worker_key: workerKey,
+      worker_name: workerName,
+      url: healthUrl,
+      route_used: routeUsed,
+      binding_used: Boolean(binding),
+      status: res.ok ? "ok" : "http_error",
+      http_status: res.status,
+      duration_ms: finishedAt - startedAt,
+      health: data,
+      raw
+    };
+  } catch (bindingErr) {
+    // fallback to public URL if binding exists but failed
+    if (binding) {
+      try {
+        routeUsed = "public_url_fallback";
+        const res = await fetch(healthUrl, {
+          method: "GET",
+          cf: { cacheTtl: 0 }
+        });
+
+        const { data, raw } = await safeParseResponse(res);
+        const finishedAt = nowTs();
+
+        return {
+          worker_key: workerKey,
+          worker_name: workerName,
+          url: healthUrl,
+          route_used: routeUsed,
+          binding_used: true,
+          binding_error: bindingErr instanceof Error ? bindingErr.message : String(bindingErr),
+          status: res.ok ? "ok" : "http_error",
+          http_status: res.status,
+          duration_ms: finishedAt - startedAt,
+          health: data,
+          raw
+        };
+      } catch (fallbackErr) {
+        const finishedAt = nowTs();
+
+        return {
+          worker_key: workerKey,
+          worker_name: workerName,
+          url: healthUrl,
+          route_used: routeUsed,
+          binding_used: true,
+          binding_error: bindingErr instanceof Error ? bindingErr.message : String(bindingErr),
+          status: "down",
+          duration_ms: finishedAt - startedAt,
+          error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)
+        };
+      }
+    }
+
+    const finishedAt = nowTs();
+
+    return {
+      worker_key: workerKey,
+      worker_name: workerName,
+      url: healthUrl,
+      route_used: routeUsed,
+      binding_used: false,
+      status: "down",
+      duration_ms: finishedAt - startedAt,
+      error: bindingErr instanceof Error ? bindingErr.message : String(bindingErr)
+    };
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    try {
+      if (!env.DB) {
+        return json({
+          ok: false,
+          error: "DB binding missing"
+        }, 500);
+      }
+
+      await ensureTables(env);
+
+      // --------------------------------------------------
+      // /health
+      // --------------------------------------------------
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-system-watchdog",
+          ts: nowTs(),
+          bindings: {
+            DB: Boolean(env.DB),
+            BEX_CANDLES: Boolean(env.BEX_CANDLES),
+            BEX_SIGNAL_ENGINE: Boolean(env.BEX_SIGNAL_ENGINE),
+            BEX_EXECUTION_GUARD: Boolean(env.BEX_EXECUTION_GUARD),
+            BEX_POSITION_ENGINE: Boolean(env.BEX_POSITION_ENGINE)
+          }
+        });
+      }
+
+      // --------------------------------------------------
+      // /workers
+      // --------------------------------------------------
+      if (url.pathname === "/workers") {
+        const workers = await env.DB
+          .prepare(`
+            SELECT *
+            FROM system_workers
+            WHERE enabled = 1
+            ORDER BY worker_key ASC
+          `)
+          .all();
+
+        const rows = (workers.results || []).map((w) => ({
+          ...w,
+          base_url_normalized: normalizeBaseUrl(w.base_url),
+          health_path_normalized: normalizeHealthPath(w.health_path),
+          health_url: buildHealthUrl(w.base_url, w.health_path),
+          binding_available: Boolean(getBindingMap(env)[w.worker_key])
+        }));
+
+        return json({
+          ok: true,
+          count: rows.length,
+          workers: rows
+        });
+      }
+
+      // --------------------------------------------------
+      // /registry/register
+      // --------------------------------------------------
+      if (url.pathname === "/registry/register" && request.method === "POST") {
+        const body = await request.json().catch(() => null);
+
+        if (!body) {
+          return json({
+            ok: false,
+            error: "Invalid JSON body"
+          }, 400);
+        }
+
+        const worker_key = String(body.worker_key || "").trim();
+        const worker_name = String(body.worker_name || "").trim();
+        const base_url = normalizeBaseUrl(String(body.base_url || "").trim());
+        const health_path = normalizeHealthPath(body.health_path || "/health");
+        const version = body.version ? String(body.version) : null;
+        const kind = body.kind ? String(body.kind) : null;
+        const capabilities = body.capabilities ? JSON.stringify(body.capabilities) : null;
+        const dependencies = body.dependencies ? JSON.stringify(body.dependencies) : null;
+        const endpoints = body.endpoints ? JSON.stringify(body.endpoints) : null;
+
+        if (!worker_key || !worker_name || !base_url) {
+          return json({
+            ok: false,
+            error: "worker_key, worker_name, and base_url are required"
+          }, 400);
+        }
+
+        await env.DB.prepare(`
+          INSERT INTO system_workers (
+            worker_key,
+            worker_name,
+            base_url,
+            health_path,
+            version,
+            kind,
+            enabled,
+            capabilities,
+            dependencies,
+            endpoints,
+            auto_discovered,
+            auto_discovered_at,
+            last_seen_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 1, ?, ?)
+          ON CONFLICT(worker_key) DO UPDATE SET
+            worker_name = excluded.worker_name,
+            base_url = excluded.base_url,
+            health_path = excluded.health_path,
+            version = excluded.version,
+            kind = excluded.kind,
+            capabilities = excluded.capabilities,
+            dependencies = excluded.dependencies,
+            endpoints = excluded.endpoints,
+            auto_discovered = 1,
+            auto_discovered_at = excluded.auto_discovered_at,
+            last_seen_at = excluded.last_seen_at
+        `)
+          .bind(
+            worker_key,
+            worker_name,
+            base_url,
+            health_path,
+            version,
+            kind,
+            capabilities,
+            dependencies,
+            endpoints,
+            nowTs(),
+            nowTs()
+          )
+          .run();
+
+        return json({
+          ok: true,
+          message: "worker registered",
+          worker_key,
+          health_url: buildHealthUrl(base_url, health_path),
+          binding_available: Boolean(getBindingMap(env)[worker_key])
+        });
+      }
+
+      // --------------------------------------------------
+      // /run
+      // --------------------------------------------------
+      if (url.pathname === "/run") {
+        const workers = await env.DB
+          .prepare(`
+            SELECT *
+            FROM system_workers
+            WHERE enabled = 1
+            ORDER BY worker_key ASC
+          `)
+          .all();
+
+        const results = [];
+
+        for (const w of workers.results || []) {
+          const result = await checkWorker(env, w);
+          const ts = nowTs();
+
+          await env.DB.prepare(`
+            UPDATE system_workers
+            SET
+              last_seen_at = ?,
+              last_health_status = ?,
+              last_health_check = ?
+            WHERE worker_key = ?
+          `)
+            .bind(
+              ts,
+              result.status,
+              ts,
+              w.worker_key
+            )
+            .run();
+
+          results.push(result);
+        }
+
+        const summary = {
+          total: results.length,
+          ok: results.filter((r) => r.status === "ok").length,
+          http_error: results.filter((r) => r.status === "http_error").length,
+          down: results.filter((r) => r.status === "down").length,
+          via_binding: results.filter((r) => r.route_used === "service_binding").length,
+          via_public_fallback: results.filter((r) => r.route_used === "public_url_fallback").length,
+          via_public_url: results.filter((r) => r.route_used === "public_url").length
+        };
+
+        return json({
+          ok: true,
+          worker: "bex-system-watchdog",
+          ts: nowTs(),
+          summary,
+          results
+        });
+      }
+
+      return new Response("BEX Watchdog Running", { status: 200 });
+    } catch (err) {
+      return json({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      }, 500);
+    }
+  }
+};

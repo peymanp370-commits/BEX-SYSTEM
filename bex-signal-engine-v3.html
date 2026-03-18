@@ -1,0 +1,1536 @@
+/**
+ * BEX Signal Engine (3-Setup + Regime + MTF v3.0)
+ * Reads from bex-candles via service binding if available.
+ * No DB required.
+ */
+
+const DEFAULT_CANDLES_BASE = "https://bex-candles.peymanp370.workers.dev";
+const DEFAULT_MARKET_REGIME_BASE = "https://bex-market-regime.peymanp370.workers.dev";
+const DEFAULT_MTF_BASE = "https://bex-mtf-engine.peymanp370.workers.dev";
+const DEFAULT_SYMBOLS = ["XAUUSD", "XAGUSD", "XAUCAD", "XAGCAD"];
+
+const BASE_TF = "15m";
+const CONFIRM_TF = "5m";
+
+const NEED_BASE = 80;
+const NEED_CONFIRM = 80;
+const DEFAULT_MIN_CONF = 24;
+const DEFAULT_TEST_MIN_CONF = 24;
+
+const SETUP_TREND_PULLBACK = "TREND_PULLBACK";
+const SETUP_BREAKOUT_CONTINUATION = "BREAKOUT_CONTINUATION";
+const SETUP_REVERSAL_EXHAUSTION = "REVERSAL_EXHAUSTION";
+
+/* ===== Frequency tuning (added fix) ===== */
+const CANDIDATE_MIN_SCORE = 24;        // allow more setups
+const REVERSAL_CONFIRM_MIN = 0.25;     // softer reversal confirmation
+const RECLAIM_ATR_FACTOR = 0.3;        // smaller reclaim distance
+/* ======================================= */
+
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Max-Age": "86400",
+};
+
+function json(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...corsHeaders,
+    },
+  });
+}
+
+function text(s, status = 200) {
+  return new Response(s, {
+    status,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      ...corsHeaders,
+    },
+  });
+}
+
+function safeJsonParse(s) {
+  try {
+    return { ok: true, value: JSON.parse(s) };
+  } catch (e) {
+    return { ok: false, error: e };
+  }
+}
+
+function clamp(n, lo, hi) {
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function last(arr) {
+  return arr && arr.length ? arr[arr.length - 1] : null;
+}
+
+function round(n, digits = 6) {
+  if (!Number.isFinite(Number(n))) return null;
+  const f = 10 ** digits;
+  return Math.round(Number(n) * f) / f;
+}
+
+function ema(values, period) {
+  if (!values || values.length < period) return null;
+  const k = 2 / (period + 1);
+  let e = values[0];
+  for (let i = 1; i < values.length; i++) {
+    e = values[i] * k + e * (1 - k);
+  }
+  return e;
+}
+
+function rsi(closes, period = 14) {
+  if (!closes || closes.length < period + 1) return null;
+
+  let gains = 0;
+  let losses = 0;
+
+  for (let i = 1; i <= period; i++) {
+    const d = closes[i] - closes[i - 1];
+    if (d >= 0) gains += d;
+    else losses += -d;
+  }
+
+  let avgGain = gains / period;
+  let avgLoss = losses / period;
+
+  for (let i = period + 1; i < closes.length; i++) {
+    const d = closes[i] - closes[i - 1];
+    const gain = d > 0 ? d : 0;
+    const loss = d < 0 ? -d : 0;
+
+    avgGain = (avgGain * (period - 1) + gain) / period;
+    avgLoss = (avgLoss * (period - 1) + loss) / period;
+  }
+
+  if (avgLoss === 0) return 100;
+  const rs = avgGain / avgLoss;
+  return 100 - 100 / (1 + rs);
+}
+
+function atr(candles, period = 14) {
+  if (!candles || candles.length < period + 1) return null;
+
+  const trs = [];
+  for (let i = 1; i < candles.length; i++) {
+    const h = candles[i].h;
+    const l = candles[i].l;
+    const pc = candles[i - 1].c;
+    const tr = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+    trs.push(tr);
+  }
+
+  let a = trs.slice(0, period).reduce((s, x) => s + x, 0) / period;
+  for (let i = period; i < trs.length; i++) {
+    a = (a * (period - 1) + trs[i]) / period;
+  }
+  return a;
+}
+
+function slope(values, lookback = 10) {
+  if (!values || values.length < lookback) return 0;
+  return values[values.length - 1] - values[values.length - lookback];
+}
+
+function candleBody(bar) {
+  if (!bar) return 0;
+  return Math.abs((bar.c || 0) - (bar.o || 0));
+}
+
+function candleRange(bar) {
+  if (!bar) return 0;
+  return Math.max(0, (bar.h || 0) - (bar.l || 0));
+}
+
+function bodyRatio(bar) {
+  const rng = candleRange(bar);
+  if (!rng) return 0;
+  return candleBody(bar) / rng;
+}
+
+function wickTop(bar) {
+  if (!bar) return 0;
+  return (bar.h || 0) - Math.max(bar.o || 0, bar.c || 0);
+}
+
+function wickBottom(bar) {
+  if (!bar) return 0;
+  return Math.min(bar.o || 0, bar.c || 0) - (bar.l || 0);
+}
+
+function getMinConfidence(url, env) {
+  const mode = (url.searchParams.get("mode") || env.SIGNAL_MODE || "live").trim().toLowerCase();
+  const qp = Number(url.searchParams.get("min_conf"));
+  if (Number.isFinite(qp) && qp >= 1 && qp <= 100) return Math.round(qp);
+
+  const envLive = Number(env.MIN_CONFIDENCE);
+  const envTest = Number(env.TEST_MIN_CONFIDENCE);
+
+  if (mode === "test" || mode === "paper") {
+    return Number.isFinite(envTest) ? Math.round(envTest) : DEFAULT_TEST_MIN_CONF;
+  }
+
+  return Number.isFinite(envLive) ? Math.round(envLive) : DEFAULT_MIN_CONF;
+}
+
+function parseSymbols(url) {
+  const all = (url.searchParams.get("all") || "").trim().toLowerCase();
+  if (all === "1" || all === "true") return DEFAULT_SYMBOLS;
+
+  const raw = (url.searchParams.get("symbol") || "").trim();
+  if (!raw) return DEFAULT_SYMBOLS;
+
+  const list = raw
+    .split(",")
+    .map(s => s.trim().toUpperCase())
+    .filter(Boolean);
+
+  const filtered = list.filter(s => DEFAULT_SYMBOLS.includes(s));
+  return filtered.length ? filtered : DEFAULT_SYMBOLS;
+}
+
+function candlesBase(env) {
+  const u = (env.CANDLES_API_URL || "").trim();
+  return u || DEFAULT_CANDLES_BASE;
+}
+
+function marketRegimeBase(env) {
+  const u = (env.MARKET_REGIME_URL || env.MARKET_REGIME_API_URL || "").trim();
+  return u || DEFAULT_MARKET_REGIME_BASE;
+}
+
+function mtfBase(env) {
+  const u = (env.MTF_ENGINE_URL || env.MTF_API_URL || "").trim();
+  return u || DEFAULT_MTF_BASE;
+}
+
+async function fetchMarketRegime(env, symbol, tf = BASE_TF, limit = 80) {
+  const path = `/run?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(tf)}&limit=${encodeURIComponent(String(limit))}`;
+
+  let r;
+  if (env.MARKET_REGIME && typeof env.MARKET_REGIME.fetch === "function") {
+    r = await env.MARKET_REGIME.fetch(
+      new Request(`https://service${path}`, { headers: { accept: "application/json" } })
+    );
+  } else {
+    r = await fetch(`${marketRegimeBase(env)}${path}`, { headers: { accept: "application/json" } });
+  }
+
+  const body = await r.text();
+  if (!r.ok) throw new Error(`Market regime upstream ${r.status}: ${body.slice(0, 200)}`);
+
+  const parsed = safeJsonParse(body);
+  if (!parsed.ok || !parsed.value?.ok) {
+    throw new Error(`Bad market regime payload: ${body.slice(0, 200)}`);
+  }
+
+  return parsed.value;
+}
+
+async function fetchMTFConfirm(env, symbol, setup, side) {
+  const path = `/confirm?symbol=${encodeURIComponent(symbol)}&setup=${encodeURIComponent(setup)}&side=${encodeURIComponent(side)}`;
+
+  let r;
+  if (env.MTF_ENGINE && typeof env.MTF_ENGINE.fetch === "function") {
+    r = await env.MTF_ENGINE.fetch(
+      new Request(`https://service${path}`, { headers: { accept: "application/json" } })
+    );
+  } else {
+    r = await fetch(`${mtfBase(env)}${path}`, { headers: { accept: "application/json" } });
+  }
+
+  const body = await r.text();
+  if (!r.ok) throw new Error(`MTF upstream ${r.status}: ${body.slice(0, 200)}`);
+
+  const parsed = safeJsonParse(body);
+  if (!parsed.ok || !parsed.value?.ok) {
+    throw new Error(`Bad MTF payload: ${body.slice(0, 200)}`);
+  }
+
+  return parsed.value;
+}
+
+function shouldSoftBypassGoldMTF(setup, mtf) {
+  const status = String(mtf?.mtf_status || "UNKNOWN").toUpperCase();
+  const symbol = String(setup?.symbol || "").toUpperCase();
+  const routedScore = Number(setup?.routed_score ?? setup?.score ?? 0);
+  const routeState = String(setup?.route_state || "").toUpperCase();
+  const setupName = String(setup?.setup || "").toUpperCase();
+  const isGold = symbol === "XAUUSD" || symbol === "XAUCAD";
+  if (!isGold || status !== "REJECTED") return false;
+  if (routeState === "BLOCKED") return false;
+  if (routedScore < 90) return false;
+  if (!(setupName === "TREND_PULLBACK" || setupName === "BREAKOUT_CONTINUATION")) return false;
+  return true;
+}
+
+function applyGoldMTFSoftBypass(setup, mtf) {
+  const mtfScore = Number(mtf?.mtf_score || 0);
+  return {
+    ...setup,
+    mtf_score: mtfScore,
+    mtf_bias: -5,
+    mtf_state: "REJECTED_SOFT",
+    mtf_actionable: true,
+    mtf_soft_bypass: true,
+    mtf: {
+      mtf_status: mtf?.mtf_status || null,
+      mtf_score: mtf?.mtf_score ?? null,
+      frames: mtf?.frames || null,
+      notes: [
+        ...(mtf?.notes || []),
+        "xau_rejected_softened_due_to_strong_setup_v4"
+      ],
+      version: mtf?.version || null,
+      mtf_ok: !!mtf?.ok,
+      mtf_error: mtf?.ok === false ? mtf?.error || null : null,
+    },
+    final_score: Number(setup?.routed_score ?? setup?.score ?? 0) - 5,
+  };
+}
+
+function applyMTFDecision(setup, mtf) {
+  const status = String(mtf?.mtf_status || "UNKNOWN").toUpperCase();
+  const mtfScore = Number(mtf?.mtf_score || 0);
+  const symbol = String(setup?.symbol || "").toUpperCase();
+  const routedScore = Number(setup?.routed_score ?? setup?.score ?? 0);
+  const routeState = String(setup?.route_state || "").toUpperCase();
+  const isGold = symbol === "XAUUSD" || symbol === "XAUCAD";
+  const softGoldBypass = shouldSoftBypassGoldMTF(setup, mtf);
+
+  let mtfBias = 0;
+  let mtfState = status;
+  let actionable = true;
+
+  if (status === "CONFIRMED") {
+    mtfBias = 6;
+  } else if (status === "LEANING") {
+    mtfBias = -2;
+    actionable = true;
+  } else if (status === "REJECTED") {
+    if (softGoldBypass) {
+      mtfBias = -7;
+      mtfState = "REJECTED_SOFT";
+      actionable = true;
+    } else {
+      mtfBias = -12;
+      actionable = false;
+    }
+  } else {
+    mtfState = "UNAVAILABLE";
+    mtfBias = -2;
+    actionable = true;
+  }
+
+  return {
+    ...setup,
+    mtf_score: mtfScore,
+    mtf_bias: mtfBias,
+    mtf_state: mtfState,
+    mtf_actionable: actionable,
+    mtf_soft_bypass: softGoldBypass,
+    mtf: {
+      mtf_status: mtf?.mtf_status || null,
+      mtf_score: mtf?.mtf_score ?? null,
+      frames: mtf?.frames || null,
+      notes: [
+        ...(mtf?.notes || []),
+        ...(softGoldBypass ? ["xau_rejected_softened_due_to_strong_setup"] : [])
+      ],
+      version: mtf?.version || null,
+      mtf_ok: !!mtf?.ok,
+      mtf_error: mtf?.ok === false ? mtf?.error || null : null,
+    },
+    final_score: routedScore + mtfBias,
+  };
+}
+
+function applyRouterDecision(setups, router) {
+  const bonuses = router?.setup_bias || {};
+  const blocked = new Set(router?.blocked_setups || []);
+  const allowed = new Set(router?.allowed_setups || []);
+  const preferred = router?.preferred_setup || null;
+
+  const mapped = setups.map(s => {
+    const routeBias = Number(bonuses[s.setup] || 0);
+    const isBlocked = blocked.has(s.setup);
+    const isAllowed = allowed.size ? allowed.has(s.setup) : !isBlocked;
+    const isPreferred = preferred === s.setup;
+    const routedScore = isBlocked ? -999 : s.score + routeBias;
+
+    return {
+      ...s,
+      base_score: s.score,
+      route_bias: routeBias,
+      routed_score: routedScore,
+      route_state: isBlocked ? "BLOCKED" : isPreferred ? "PREFERRED" : isAllowed ? "ALLOWED" : "NEUTRAL",
+      preferred_by_router: isPreferred,
+      blocked_by_router: isBlocked,
+      allowed_by_router: isAllowed,
+    };
+  });
+
+  mapped.sort((a, b) => (b.routed_score || 0) - (a.routed_score || 0));
+
+  return {
+    setups: mapped,
+    top: mapped[0] || null,
+    router_meta: {
+      regime: router?.regime || null,
+      regime_confidence: router?.regime_confidence ?? null,
+      preferred_setup: preferred,
+      allowed_setups: Array.from(allowed),
+      blocked_setups: Array.from(blocked),
+      setup_bias: bonuses,
+      confidence_tier: router?.confidence_tier || null,
+      route_notes: router?.route_notes || [],
+      router_version: router?.router_version || null,
+    }
+  };
+}
+
+async function fetchCandles(env, symbol, tf, limit) {
+  const baseUrl = candlesBase(env);
+  const path = `/candles?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(tf)}&limit=${encodeURIComponent(String(limit))}`;
+
+  let r;
+  if (env.CANDLES && typeof env.CANDLES.fetch === "function") {
+    r = await env.CANDLES.fetch(
+      new Request(`https://service${path}`, { headers: { accept: "application/json" } })
+    );
+  } else {
+    r = await fetch(`${baseUrl}${path}`, { headers: { accept: "application/json" } });
+  }
+
+  const body = await r.text();
+  if (!r.ok) throw new Error(`Candles upstream ${r.status}: ${body.slice(0, 200)}`);
+
+  const parsed = safeJsonParse(body);
+  if (!parsed.ok || !parsed.value?.ok) {
+    throw new Error(`Bad candles payload: ${body.slice(0, 200)}`);
+  }
+
+  return (parsed.value.candles || []).map(c => ({
+    t: Number(c.bucket ?? c.t ?? 0),
+    o: Number(c.open ?? c.o),
+    h: Number(c.high ?? c.h),
+    l: Number(c.low ?? c.l),
+    c: Number(c.close ?? c.c),
+    v: Number(c.volume ?? c.v ?? 0),
+  }));
+}
+
+function getTrendFeatures(base) {
+  const closes = base.map(c => c.c);
+  const lastBar = last(base);
+  const e9 = ema(closes.slice(-70), 9);
+  const e20 = ema(closes.slice(-120), 20);
+  const e50 = ema(closes.slice(-160), 50);
+  const r = rsi(closes.slice(-160), 14);
+  const a = atr(base.slice(-120), 14) || ((lastBar?.c || 1) * 0.002);
+
+  if (!lastBar || e9 == null || e20 == null || e50 == null || r == null) return null;
+
+  const s6 = slope(closes.slice(-30), 6);
+  const s10 = slope(closes.slice(-40), 10);
+  const trendUp = lastBar.c > e20 && e20 > e50 && s10 > 0;
+  const trendDown = lastBar.c < e20 && e20 < e50 && s10 < 0;
+
+  return {
+    e9, e20, e50, r, a, s6, s10,
+    lastClose: lastBar.c,
+    trendUp,
+    trendDown,
+    above20: lastBar.c > e20,
+    below20: lastBar.c < e20,
+    above50: lastBar.c > e50,
+    below50: lastBar.c < e50,
+    pullbackDistanceTo20: Math.abs(lastBar.c - e20),
+    pullbackDistanceTo9: Math.abs(lastBar.c - e9),
+  };
+}
+
+function getBreakoutFeatures(base) {
+  if (!base || base.length < 40) return null;
+
+  const lastBar = last(base);
+  const prev = base.slice(0, -1);
+  const recent = prev.slice(-18);
+  const hi = Math.max(...recent.map(c => c.h));
+  const lo = Math.min(...recent.map(c => c.l));
+  const a = atr(base.slice(-120), 14) || ((lastBar?.c || 1) * 0.002);
+
+  const closeAbove = lastBar.c > hi;
+  const closeBelow = lastBar.c < lo;
+  const breakoutUpDistance = lastBar.c - hi;
+  const breakoutDownDistance = lo - lastBar.c;
+  const body = candleBody(lastBar);
+  const bodyPctAtr = a ? body / a : 0;
+  const closeLocation = candleRange(lastBar) > 0
+    ? (lastBar.c - lastBar.l) / candleRange(lastBar)
+    : 0.5;
+
+  return {
+    hi,
+    lo,
+    a,
+    closeAbove,
+    closeBelow,
+    breakoutUpDistance,
+    breakoutDownDistance,
+    bodyPctAtr,
+    closeLocation,
+    bodyRatio: bodyRatio(lastBar),
+    lastBar,
+  };
+}
+
+function getPullbackFeatures(base) {
+  if (!base || base.length < 35) return null;
+
+  const closes = base.map(c => c.c);
+  const e9 = ema(closes.slice(-70), 9);
+  const e20 = ema(closes.slice(-120), 20);
+  const e50 = ema(closes.slice(-160), 50);
+  const r = rsi(closes.slice(-160), 14);
+  const lastBar = last(base);
+  const prev3 = base.slice(-4, -1);
+
+  if (!lastBar || e9 == null || e20 == null || e50 == null || r == null || prev3.length < 3) return null;
+
+  const recentLow = Math.min(...prev3.map(c => c.l));
+  const recentHigh = Math.max(...prev3.map(c => c.h));
+  const lowerWick = wickBottom(lastBar);
+  const upperWick = wickTop(lastBar);
+  const body = candleBody(lastBar);
+  const range = candleRange(lastBar);
+  const bodyPct = bodyRatio(lastBar);
+  const valueHigh = Math.max(e9, e20);
+  const valueLow = Math.min(e9, e20);
+
+  const rawProbeIntoLongValue = recentLow <= valueHigh * 1.0015 || lastBar.l <= valueHigh * 1.001;
+  const rawProbeIntoShortValue = recentHigh >= valueLow * 0.9985 || lastBar.h >= valueLow * 0.999;
+
+  const closeAboveValue = lastBar.c > valueHigh;
+  const closeBelowValue = lastBar.c < valueLow;
+  const reclaim20Long = lastBar.c > e20 && lastBar.c >= e9 * 0.997;
+  const reclaim20Short = lastBar.c < e20 && lastBar.c <= e9 * 1.003;
+
+  const bullishResponse =
+    lastBar.c >= lastBar.o &&
+    (bodyPct >= 0.35 || lowerWick > upperWick) &&
+    range > 0;
+
+  const bearishResponse =
+    lastBar.c <= lastBar.o &&
+    (bodyPct >= 0.35 || upperWick > lowerWick) &&
+    range > 0;
+
+  let probeIntoLongValue = rawProbeIntoLongValue && !closeBelowValue && (lastBar.c > lastBar.o || lowerWick > upperWick || closeAboveValue);
+  let probeIntoShortValue = rawProbeIntoShortValue && !closeAboveValue && (lastBar.c < lastBar.o || upperWick > lowerWick || closeBelowValue);
+
+  if (probeIntoLongValue && probeIntoShortValue) {
+    if (closeAboveValue && !closeBelowValue) probeIntoShortValue = false;
+    else if (closeBelowValue && !closeAboveValue) probeIntoLongValue = false;
+    else if (lowerWick > upperWick) probeIntoShortValue = false;
+    else if (upperWick > lowerWick) probeIntoLongValue = false;
+    else if (lastBar.c >= lastBar.o) probeIntoShortValue = false;
+    else probeIntoLongValue = false;
+  }
+
+  const longProbe = probeIntoLongValue && closeAboveValue;
+  const shortProbe = probeIntoShortValue && closeBelowValue;
+
+  let touchedValueLong = longProbe && reclaim20Long && bullishResponse;
+  let touchedValueShort = shortProbe && reclaim20Short && bearishResponse;
+
+  if (touchedValueLong && touchedValueShort) {
+    const longDistance = Math.abs(lastBar.c - valueHigh);
+    const shortDistance = Math.abs(lastBar.c - valueLow);
+    if (closeAboveValue && !closeBelowValue) touchedValueShort = false;
+    else if (closeBelowValue && !closeAboveValue) touchedValueLong = false;
+    else if (reclaim20Long && !reclaim20Short) touchedValueShort = false;
+    else if (reclaim20Short && !reclaim20Long) touchedValueLong = false;
+    else if (longDistance <= shortDistance) touchedValueShort = false;
+    else touchedValueLong = false;
+  }
+
+  return {
+    e9,
+    e20,
+    e50,
+    r,
+    lastBar,
+    probeIntoLongValue,
+    probeIntoShortValue,
+    longProbe,
+    shortProbe,
+    touchedValueLong,
+    touchedValueShort,
+    reclaim20Long,
+    reclaim20Short,
+    closeAboveValue,
+    closeBelowValue,
+    bodyRatio: bodyPct,
+    lowerWick,
+    upperWick,
+  };
+}
+
+function getReversalFeatures(base) {
+  if (!base || base.length < 40) return null;
+
+  const closes = base.map(c => c.c);
+  const r = rsi(closes.slice(-200), 14);
+  const lastBar = last(base);
+  const seg = base.slice(-24);
+  const lows = seg.map(c => c.l);
+  const highs = seg.map(c => c.h);
+
+  if (r == null || !lastBar) return null;
+
+  const minIdx = lows.indexOf(Math.min(...lows));
+  const maxIdx = highs.indexOf(Math.max(...highs));
+
+  const prev5 = base.slice(-6, -1);
+  const last5High = Math.max(...prev5.map(c => c.h));
+  const last5Low = Math.min(...prev5.map(c => c.l));
+
+  return {
+    r,
+    lastBar,
+    exhaustionLong: r < 38 && minIdx < 18,
+    exhaustionShort: r > 62 && maxIdx < 18,
+    reclaimLong: lastBar.c > last5High,
+    reclaimShort: lastBar.c < last5Low,
+    bodyRatio: bodyRatio(lastBar),
+    lowerWick: wickBottom(lastBar),
+    upperWick: wickTop(lastBar),
+  };
+}
+
+function confirmWithTF(confirmCandles, side) {
+  if (!confirmCandles || confirmCandles.length < 30) {
+    return { score: 0, details: { error: "not_enough_confirm_candles" } };
+  }
+
+  const closes = confirmCandles.map(c => c.c);
+  const e9 = ema(closes.slice(-70), 9);
+  const e20 = ema(closes.slice(-120), 20);
+  const e50 = ema(closes.slice(-160), 50);
+  const r = rsi(closes.slice(-160), 14);
+  const lastBar = last(confirmCandles);
+
+  if (e9 == null || e20 == null || e50 == null || r == null || !lastBar) {
+    return { score: 0, details: { error: "indicators_unavailable" } };
+  }
+
+  const lastC = lastBar.c;
+  const range = candleRange(lastBar);
+  const rangePos = range > 0 ? (lastC - lastBar.l) / range : 0.5;
+  const s6 = slope(closes.slice(-20), 6);
+  const s10 = slope(closes.slice(-30), 10);
+
+  let alignedCount = 0;
+  let score = 0;
+
+  if (side === "BUY") {
+    if (lastC > e9) { score += 0.18; alignedCount++; }
+    if (lastC > e20) { score += 0.22; alignedCount++; }
+    if (e20 > e50) { score += 0.20; alignedCount++; }
+    if (r >= 50) { score += 0.16; alignedCount++; }
+    if (s6 > 0) { score += 0.12; alignedCount++; }
+    if (s10 > 0) { score += 0.08; alignedCount++; }
+    if (rangePos >= 0.55) score += 0.04;
+  } else {
+    if (lastC < e9) { score += 0.18; alignedCount++; }
+    if (lastC < e20) { score += 0.22; alignedCount++; }
+    if (e20 < e50) { score += 0.20; alignedCount++; }
+    if (r <= 50) { score += 0.16; alignedCount++; }
+    if (s6 < 0) { score += 0.12; alignedCount++; }
+    if (s10 < 0) { score += 0.08; alignedCount++; }
+    if (rangePos <= 0.45) score += 0.04;
+  }
+
+  return {
+    score: clamp(score, 0, 1),
+    details: {
+      rsi: round(r, 2),
+      ema9: round(e9, 6),
+      ema20: round(e20, 6),
+      ema50: round(e50, 6),
+      slope6: round(s6, 6),
+      slope10: round(s10, 6),
+      last_close: round(lastC, 6),
+      candle_dir: lastBar.c > lastBar.o ? "UP" : lastBar.c < lastBar.o ? "DOWN" : "FLAT",
+      range_pos: round(rangePos, 4),
+      aligned_count: alignedCount,
+    }
+  };
+}
+
+function confirmForSetup(confirmCandles, setupName, side) {
+  const raw = confirmWithTF(confirmCandles, side);
+
+  let adjusted = raw.score || 0;
+
+  if (setupName === SETUP_TREND_PULLBACK) {
+    adjusted = raw.score * 1.05;
+  } else if (setupName === SETUP_BREAKOUT_CONTINUATION) {
+    adjusted = raw.score * 1.15;
+  } else if (setupName === SETUP_REVERSAL_EXHAUSTION) {
+    adjusted = raw.score * 0.95;
+  }
+
+  return {
+    score: clamp(adjusted, 0, 1),
+    details: raw.details || {}
+  };
+}
+
+function scoreTrendPullback(trend, pullback, confirmState, side) {
+  let score = 0;
+
+  const structureOk = side === "BUY" ? trend.trendUp : trend.trendDown;
+  const softStructureOk = side === "BUY"
+    ? (trend.above20 && trend.above50 && trend.s6 >= -(trend.a * 0.08))
+    : (trend.below20 && trend.below50 && trend.s6 <= (trend.a * 0.08));
+  const reclaimOk = side === "BUY" ? pullback.reclaim20Long : pullback.reclaim20Short;
+  const valueOk = side === "BUY" ? pullback.touchedValueLong : pullback.touchedValueShort;
+  const probeOk = side === "BUY" ? pullback.probeIntoLongValue : pullback.probeIntoShortValue;
+  const responseOk = side === "BUY"
+    ? (pullback.lowerWick >= pullback.upperWick || pullback.closeAboveValue)
+    : (pullback.upperWick >= pullback.lowerWick || pullback.closeBelowValue);
+
+  if (structureOk) score += 26;
+  else if (softStructureOk) score += 18;
+  if (valueOk) score += 20;
+  else if (probeOk) score += 12;
+  if (reclaimOk) score += 16;
+  else if (responseOk) score += 8;
+
+  if (side === "BUY" && trend.r >= 46 && trend.r <= 68) score += 10;
+  if (side === "SELL" && trend.r <= 54 && trend.r >= 32) score += 10;
+
+  score += Math.round((confirmState.score || 0) * 16);
+
+  if (pullback.bodyRatio >= 0.30) score += 6;
+  if ((side === "BUY" && pullback.closeAboveValue) || (side === "SELL" && pullback.closeBelowValue)) score += 6;
+  if (Math.abs(trend.s6) > trend.a * 0.06) score += 6;
+
+  return clamp(Math.round(score), 0, 100);
+}
+
+function scoreBreakoutContinuation(trend, breakout, confirmState, side) {
+  let score = 0;
+
+  score += 24;
+
+  if (side === "BUY" && trend.trendUp) score += 10;
+  else if (side === "BUY" && (trend.above20 || trend.s6 > 0)) score += 6;
+  if (side === "SELL" && trend.trendDown) score += 10;
+  else if (side === "SELL" && (trend.below20 || trend.s6 < 0)) score += 6;
+
+  const dist = side === "BUY" ? breakout.breakoutUpDistance : breakout.breakoutDownDistance;
+  score += Math.round(clamp((dist + breakout.a * 0.08) / (breakout.a * 0.40), 0, 1) * 18);
+
+  score += Math.round(clamp(breakout.bodyPctAtr / 0.9, 0, 1) * 16);
+
+  if (side === "BUY" && breakout.closeLocation >= 0.58) score += 8;
+  if (side === "SELL" && breakout.closeLocation <= 0.42) score += 8;
+
+  score += Math.round((confirmState.score || 0) * 15);
+
+  return clamp(Math.round(score), 0, 100);
+}
+
+function scoreReversalExhaustion(trend, reversal, confirmState, side) {
+  let score = 0;
+
+  score += 20;
+
+  if (side === "BUY" && reversal.r < 36) score += 14;
+  else if (side === "BUY" && reversal.r < 42) score += 8;
+  if (side === "SELL" && reversal.r > 64) score += 14;
+  else if (side === "SELL" && reversal.r > 58) score += 8;
+
+  if (side === "BUY" && reversal.lowerWick > 0) score += 8;
+  if (side === "SELL" && reversal.upperWick > 0) score += 8;
+
+  if (reversal.bodyRatio >= 0.18 && reversal.bodyRatio <= 0.75) score += 10;
+
+  score += Math.round((confirmState.score || 0) * 16);
+
+  if (side === "BUY" && !trend.trendDown) score += 6;
+  if (side === "SELL" && !trend.trendUp) score += 6;
+
+  return clamp(Math.round(score), 0, 100);
+}
+
+function detectTrendPullbackSetup(base, confirm) {
+  const trend = getTrendFeatures(base);
+  const pullback = getPullbackFeatures(base);
+  if (!trend || !pullback) return null;
+
+  const longStrong =
+    trend.trendUp &&
+    pullback.touchedValueLong &&
+    pullback.reclaim20Long &&
+    trend.r >= 46;
+
+  const longSoft =
+    trend.above20 &&
+    trend.above50 &&
+    pullback.probeIntoLongValue &&
+    (pullback.reclaim20Long || pullback.closeAboveValue || pullback.lowerWick > pullback.upperWick) &&
+    trend.r >= 42;
+
+  const shortStrong =
+    trend.trendDown &&
+    pullback.touchedValueShort &&
+    pullback.reclaim20Short &&
+    trend.r <= 54;
+
+  const shortSoft =
+    trend.below20 &&
+    trend.below50 &&
+    pullback.probeIntoShortValue &&
+    (pullback.reclaim20Short || pullback.closeBelowValue || pullback.upperWick > pullback.lowerWick) &&
+    trend.r <= 58;
+
+  const longCandidate = longStrong || longSoft;
+  const shortCandidate = shortStrong || shortSoft;
+
+  if (!longCandidate && !shortCandidate) return null;
+
+  const longConfirm = longCandidate
+    ? confirmForSetup(confirm, SETUP_TREND_PULLBACK, "BUY")
+    : null;
+
+  const shortConfirm = shortCandidate
+    ? confirmForSetup(confirm, SETUP_TREND_PULLBACK, "SELL")
+    : null;
+
+  const longSoftMode = longCandidate ? !longStrong : false;
+  const shortSoftMode = shortCandidate ? !shortStrong : false;
+
+  const longScore = longCandidate
+    ? scoreTrendPullback(trend, pullback, longConfirm, "BUY") - (longSoftMode ? 6 : 0)
+    : -999;
+
+  const shortScore = shortCandidate
+    ? scoreTrendPullback(trend, pullback, shortConfirm, "SELL") - (shortSoftMode ? 6 : 0)
+    : -999;
+
+  let side, score, confirmState, softMode;
+
+  if (longScore > shortScore) {
+    side = "BUY";
+    score = longScore;
+    confirmState = longConfirm;
+    softMode = longSoftMode;
+  } else if (shortScore > longScore) {
+    side = "SELL";
+    score = shortScore;
+    confirmState = shortConfirm;
+    softMode = shortSoftMode;
+  } else {
+    const longEdge =
+      (trend.r >= 48 ? 1 : 0) +
+      (pullback.reclaim20Long ? 1 : 0) +
+      (pullback.closeAboveValue ? 1 : 0) +
+      ((longConfirm?.score || 0) >= (shortConfirm?.score || 0) ? 1 : 0);
+
+    const shortEdge =
+      (trend.r <= 52 ? 1 : 0) +
+      (pullback.reclaim20Short ? 1 : 0) +
+      (pullback.closeBelowValue ? 1 : 0) +
+      ((shortConfirm?.score || 0) > (longConfirm?.score || 0) ? 1 : 0);
+
+    if (shortEdge > longEdge) {
+      side = "SELL";
+      score = shortScore;
+      confirmState = shortConfirm;
+      softMode = shortSoftMode;
+    } else {
+      side = "BUY";
+      score = longScore;
+      confirmState = longConfirm;
+      softMode = longSoftMode;
+    }
+  }
+
+  return {
+    setup: SETUP_TREND_PULLBACK,
+    side,
+    score,
+    entry: trend.lastClose,
+    atr: trend.a,
+    regime_hint: "TREND",
+    confirm: confirmState,
+    components: {
+      trend_structure: side === "BUY" ? (trend.trendUp ? 1 : 0.65) : (trend.trendDown ? 1 : 0.65),
+      value_touch: side === "BUY"
+        ? (pullback.touchedValueLong ? 1 : (pullback.probeIntoLongValue ? 0.65 : 0))
+        : (pullback.touchedValueShort ? 1 : (pullback.probeIntoShortValue ? 0.65 : 0)),
+      reclaim: side === "BUY"
+        ? (pullback.reclaim20Long ? 1 : (pullback.closeAboveValue ? 0.65 : 0))
+        : (pullback.reclaim20Short ? 1 : (pullback.closeBelowValue ? 0.65 : 0)),
+      confirm_5m: confirmState?.score || 0,
+      soft_mode: softMode ? 1 : 0
+    },
+    reasons: side === "BUY"
+      ? [
+          trend.trendUp ? "trend_structure_ok" : "trend_bias_present",
+          pullback.touchedValueLong ? "pullback_to_value" : "pullback_probe_detected",
+          pullback.reclaim20Long ? "reclaim_confirmed" : "response_started"
+        ]
+      : [
+          trend.trendDown ? "trend_structure_ok" : "trend_bias_present",
+          pullback.touchedValueShort ? "pullback_to_value" : "pullback_probe_detected",
+          pullback.reclaim20Short ? "reclaim_confirmed" : "response_started"
+        ],
+    debug_candidates: {
+      long_candidate_detected: longCandidate,
+      short_candidate_detected: shortCandidate,
+      long_candidate_score: longCandidate ? Math.round(longScore) : null,
+      short_candidate_score: shortCandidate ? Math.round(shortScore) : null,
+      side_selection_reason:
+        longScore > shortScore
+          ? "higher_score_buy"
+          : shortScore > longScore
+          ? "higher_score_sell"
+          : "tie_breaker"
+    }
+  };
+}
+
+function detectBreakoutContinuationSetup(base, confirm) {
+  const trend = getTrendFeatures(base);
+  const breakout = getBreakoutFeatures(base);
+  if (!trend || !breakout) return null;
+
+  const longStrong =
+    trend.trendUp &&
+    breakout.closeAbove &&
+    breakout.breakoutUpDistance > 0 &&
+    breakout.bodyPctAtr >= 0.45 &&
+    trend.r >= 52;
+
+  const longSoft =
+    trend.above20 &&
+    breakout.closeAbove &&
+    breakout.bodyPctAtr >= 0.25 &&
+    breakout.closeLocation >= 0.55 &&
+    trend.r >= 48;
+
+  const shortStrong =
+    trend.trendDown &&
+    breakout.closeBelow &&
+    breakout.breakoutDownDistance > 0 &&
+    breakout.bodyPctAtr >= 0.45 &&
+    trend.r <= 48;
+
+  const shortSoft =
+    trend.below20 &&
+    breakout.closeBelow &&
+    breakout.bodyPctAtr >= 0.25 &&
+    breakout.closeLocation <= 0.45 &&
+    trend.r <= 52;
+
+  const longCandidate = longStrong || longSoft;
+  const shortCandidate = shortStrong || shortSoft;
+
+  if (!longCandidate && !shortCandidate) return null;
+
+  const longConfirm = longCandidate
+    ? confirmForSetup(confirm, SETUP_BREAKOUT_CONTINUATION, "BUY")
+    : null;
+
+  const shortConfirm = shortCandidate
+    ? confirmForSetup(confirm, SETUP_BREAKOUT_CONTINUATION, "SELL")
+    : null;
+
+  const longSoftMode = longCandidate ? !longStrong : false;
+  const shortSoftMode = shortCandidate ? !shortStrong : false;
+
+  const longScore = longCandidate
+    ? scoreBreakoutContinuation(trend, breakout, longConfirm, "BUY") - (longSoftMode ? 5 : 0)
+    : -999;
+
+  const shortScore = shortCandidate
+    ? scoreBreakoutContinuation(trend, breakout, shortConfirm, "SELL") - (shortSoftMode ? 5 : 0)
+    : -999;
+
+  let side, score, confirmState, softMode;
+
+  if (longScore > shortScore) {
+    side = "BUY";
+    score = longScore;
+    confirmState = longConfirm;
+    softMode = longSoftMode;
+  } else if (shortScore > longScore) {
+    side = "SELL";
+    score = shortScore;
+    confirmState = shortConfirm;
+    softMode = shortSoftMode;
+  } else {
+    const longEdge =
+      (breakout.closeAbove ? 1 : 0) +
+      (breakout.closeLocation >= 0.58 ? 1 : 0) +
+      ((longConfirm?.score || 0) >= (shortConfirm?.score || 0) ? 1 : 0);
+
+    const shortEdge =
+      (breakout.closeBelow ? 1 : 0) +
+      (breakout.closeLocation <= 0.42 ? 1 : 0) +
+      ((shortConfirm?.score || 0) > (longConfirm?.score || 0) ? 1 : 0);
+
+    if (shortEdge > longEdge) {
+      side = "SELL";
+      score = shortScore;
+      confirmState = shortConfirm;
+      softMode = shortSoftMode;
+    } else {
+      side = "BUY";
+      score = longScore;
+      confirmState = longConfirm;
+      softMode = longSoftMode;
+    }
+  }
+
+  return {
+    setup: SETUP_BREAKOUT_CONTINUATION,
+    side,
+    score,
+    entry: trend.lastClose,
+    atr: breakout.a,
+    regime_hint: "TREND",
+    confirm: confirmState,
+    components: {
+      trend_structure: side === "BUY" ? (trend.trendUp ? 1 : 0.65) : (trend.trendDown ? 1 : 0.65),
+      breakout_close: side === "BUY" ? (breakout.closeAbove ? 1 : 0) : (breakout.closeBelow ? 1 : 0),
+      breakout_strength: clamp((breakout.bodyPctAtr || 0) / 0.9, 0, 1),
+      confirm_5m: confirmState?.score || 0,
+      soft_mode: softMode ? 1 : 0
+    },
+    reasons: [
+      "trend_structure_ok",
+      "breakout_close_confirmed",
+      "momentum_continuation_ready"
+    ],
+    debug_candidates: {
+      long_candidate_detected: longCandidate,
+      short_candidate_detected: shortCandidate,
+      long_candidate_score: longCandidate ? Math.round(longScore) : null,
+      short_candidate_score: shortCandidate ? Math.round(shortScore) : null,
+      side_selection_reason:
+        longScore > shortScore
+          ? "higher_score_buy"
+          : shortScore > longScore
+          ? "higher_score_sell"
+          : "tie_breaker"
+    }
+  };
+}
+
+function detectReversalExhaustionSetup(base, confirm) {
+  const trend = getTrendFeatures(base);
+  const reversal = getReversalFeatures(base);
+  if (!trend || !reversal) return null;
+
+  const longExhaust = reversal.exhaustionLong || (reversal.r < 42 && reversal.lowerWick > reversal.upperWick && reversal.bodyRatio <= 0.45);
+  const shortExhaust = reversal.exhaustionShort || (reversal.r > 58 && reversal.upperWick > reversal.lowerWick && reversal.bodyRatio <= 0.45);
+  const longReclaim = reversal.reclaimLong || (reversal.lastBar.c >= reversal.lastBar.o && reversal.lowerWick > reversal.upperWick);
+  const shortReclaim = reversal.reclaimShort || (reversal.lastBar.c <= reversal.lastBar.o && reversal.upperWick > reversal.lowerWick);
+
+  let side = null;
+  let softMode = false;
+  if (longExhaust && longReclaim) {
+    side = "BUY";
+    softMode = !(reversal.exhaustionLong && reversal.reclaimLong);
+  }
+  if (shortExhaust && shortReclaim) {
+    if (!side) {
+      side = "SELL";
+      softMode = !(reversal.exhaustionShort && reversal.reclaimShort);
+    } else {
+      const longEdge = (reversal.r < 40 ? 1 : 0) + (reversal.lowerWick > reversal.upperWick ? 1 : 0);
+      const shortEdge = (reversal.r > 60 ? 1 : 0) + (reversal.upperWick > reversal.lowerWick ? 1 : 0);
+      if (shortEdge > longEdge) {
+        side = "SELL";
+        softMode = !(reversal.exhaustionShort && reversal.reclaimShort);
+      }
+    }
+  }
+  if (!side) return null;
+
+  const confirmState = confirmForSetup(confirm, SETUP_REVERSAL_EXHAUSTION, side);
+  const score = scoreReversalExhaustion(trend, reversal, confirmState, side) - (softMode ? 5 : 0);
+
+  return {
+    setup: SETUP_REVERSAL_EXHAUSTION,
+    side,
+    score,
+    entry: trend.lastClose,
+    atr: trend.a,
+    regime_hint: "RANGE",
+    confirm: confirmState,
+    components: {
+      exhaustion: softMode ? 0.7 : 1,
+      reclaim: side === "BUY" ? (reversal.reclaimLong ? 1 : 0.7) : (reversal.reclaimShort ? 1 : 0.7),
+      rejection_wick: side === "BUY" ? reversal.lowerWick : reversal.upperWick,
+      confirm_5m: confirmState.score,
+      soft_mode: softMode ? 1 : 0
+    },
+    reasons: softMode
+      ? ["exhaustion_bias_detected", "failed_push_attempt", "reclaim_started"]
+      : ["exhaustion_detected", "failed_push", "reclaim_confirmed"]
+  };
+}
+
+function makeSignalId(symbol, tf, setup, side) {
+  return [
+    symbol || "UNKNOWN",
+    tf || BASE_TF,
+    setup || "SETUP",
+    side || "NA",
+    Date.now(),
+    Math.floor(Math.random() * 1000000)
+  ].join("-");
+}
+
+function buildExecutionFields(symbol, top, risk = null) {
+  const entry = round(top?.entry, 6);
+  const atrVal = round(top?.atr, 6);
+  const computedRisk = risk || buildRisk(top?.entry, top?.atr, top?.side, symbol);
+  const sl = computedRisk && Number.isFinite(computedRisk.sl) ? round(computedRisk.sl, 6) : null;
+  const tp = computedRisk && Number.isFinite(computedRisk.tp) ? round(computedRisk.tp, 6) : null;
+  const setupType = top?.setup || null;
+  const side = top?.side || null;
+  return {
+    signal_id: makeSignalId(symbol, BASE_TF, setupType, side),
+    symbol,
+    tf: BASE_TF,
+    setup_type: setupType,
+    type: setupType,
+    side,
+    confidence: top?.final_score ?? top?.routed_score ?? top?.score ?? null,
+    final_confidence: top?.final_score ?? top?.routed_score ?? top?.score ?? null,
+    entry_mode: "LIMIT_OR_MARKET",
+    entry,
+    sl,
+    tp,
+    atr: atrVal,
+    setup_zone: {
+      reference_entry: entry,
+      atr: atrVal
+    },
+    sl_reference: sl,
+    tp_reference: tp,
+    status: "READY",
+    actionable: true,
+    regime_hint: top?.regime_hint || null,
+    meta: {
+      engine: "signal-engine",
+      tf: BASE_TF,
+      symbol
+    }
+  };
+}
+
+function buildRisk(entry, atrVal, side, symbol) {
+  const volMult =
+    symbol === "XAGUSD" || symbol === "XAGCAD"
+      ? 1.8
+      : 1.45;
+
+  const slDist = (atrVal || (entry * 0.002)) * volMult;
+
+  if (side === "BUY") {
+    return { sl: entry - slDist, tp: entry + slDist * 1.9 };
+  }
+  return { sl: entry + slDist, tp: entry - slDist * 1.9 };
+}
+
+function buildNoSetupResponse(symbol, detectors = {}) {
+  return {
+    ok: true,
+    symbol,
+    tf: BASE_TF,
+    signal: null,
+    note: "No valid setup right now",
+    debug: {
+      status: "NO_SETUP",
+      reasons: ["no_setup_matched"],
+      detectors
+    }
+  };
+}
+
+function formatRejectedSetups(setups) {
+  return setups.slice(1).map(x => ({
+    setup: x.setup,
+    side: x.side,
+    base_score: x.base_score ?? x.score,
+    route_bias: x.route_bias ?? 0,
+    routed_score: x.routed_score ?? x.score,
+    mtf_bias: x.mtf_bias ?? 0,
+    final_score: x.final_score ?? x.routed_score ?? x.score,
+    route_state: x.route_state || "UNROUTED",
+    mtf_state: x.mtf_state || null
+  }));
+}
+
+function buildBlockedSetupResponse(symbol, minConf, top, setups, routerMeta, mtfMeta = null) {
+  return {
+    ok: true,
+    symbol,
+    tf: BASE_TF,
+    signal: null,
+    note: `Blocked setup: ${top.setup} ${top.side}`,
+    debug: {
+      status: "BLOCKED",
+      selected_setup: top.setup,
+      selected_side: top.side,
+      blocked_actionable: false,
+      min_confidence: minConf,
+      regime_hint: top.regime_hint,
+      reasons: top.reasons,
+      components: top.components,
+      confirmScore: round(top.confirm?.score || 0, 4),
+      base_score: top.base_score ?? top.score,
+      route_bias: top.route_bias ?? 0,
+      routed_score: top.routed_score ?? top.score,
+      route_state: top.route_state || "BLOCKED",
+      mtf_bias: top.mtf_bias ?? 0,
+      mtf_score: top.mtf_score ?? null,
+      final_score: top.final_score ?? top.routed_score ?? top.score,
+      mtf_state: top.mtf_state || null,
+      router: routerMeta,
+      mtf: mtfMeta,
+      rejected_setups: formatRejectedSetups(setups)
+    }
+  };
+}
+
+function buildWeakSetupResponse(symbol, minConf, top, setups, routerMeta, mtfMeta = null) {
+  const risk = buildRisk(top.entry, top.atr, top.side, symbol);
+  const signal = buildExecutionFields(symbol, top, risk);
+  signal.status = "WEAK";
+  signal.actionable = false;
+
+  return {
+    ok: true,
+    symbol,
+    tf: BASE_TF,
+    signal,
+    note: `Setup found but confidence < ${minConf} (${top.final_score ?? top.routed_score ?? top.score})`,
+    debug: {
+      status: "WEAK_SETUP",
+      selected_setup: top.setup,
+      selected_side: top.side,
+      min_confidence: minConf,
+      regime_hint: top.regime_hint,
+      reasons: top.reasons,
+      components: top.components,
+      confirmScore: round(top.confirm?.score || 0, 4),
+      base_score: top.base_score ?? top.score,
+      route_bias: top.route_bias ?? 0,
+      routed_score: top.routed_score ?? top.score,
+      route_state: top.route_state || "UNROUTED",
+      mtf_bias: top.mtf_bias ?? 0,
+      mtf_score: top.mtf_score ?? null,
+      final_score: top.final_score ?? top.routed_score ?? top.score,
+      mtf_state: top.mtf_state || null,
+      router: routerMeta,
+      mtf: mtfMeta,
+      rejected_setups: formatRejectedSetups(setups)
+    }
+  };
+}
+
+function buildReadySetupResponse(symbol, minConf, top, setups, risk, routerMeta, mtfMeta = null) {
+  const signal = buildExecutionFields(symbol, top, risk);
+  signal.note = "3-setup engine = Trend Pullback / Breakout Continuation / Reversal Exhaustion";
+
+  return {
+    ok: true,
+    symbol,
+    tf: BASE_TF,
+    signal,
+    debug: {
+      status: "READY",
+      selected_setup: top.setup,
+      selected_side: top.side,
+      min_confidence: minConf,
+      regime_hint: top.regime_hint,
+      reasons: top.reasons,
+      components: top.components,
+      confirmScore: round(top.confirm?.score || 0, 4),
+      base_score: top.base_score ?? top.score,
+      route_bias: top.route_bias ?? 0,
+      routed_score: top.routed_score ?? top.score,
+      route_state: top.route_state || "UNROUTED",
+      mtf_bias: top.mtf_bias ?? 0,
+      mtf_score: top.mtf_score ?? null,
+      final_score: top.final_score ?? top.routed_score ?? top.score,
+      mtf_state: top.mtf_state || null,
+      router: routerMeta,
+      mtf: mtfMeta,
+      rejected_setups: formatRejectedSetups(setups)
+    }
+  };
+}
+
+async function buildSignal(env, symbol, minConf) {
+  const base = await fetchCandles(env, symbol, BASE_TF, 220);
+  const confirm = await fetchCandles(env, symbol, CONFIRM_TF, 220);
+
+  if (base.length < NEED_BASE || confirm.length < NEED_CONFIRM) {
+    return {
+      ok: false,
+      symbol,
+      error: "Not enough candle history yet",
+      debug: {
+        need_base: NEED_BASE,
+        need_confirm: NEED_CONFIRM,
+        have_base: base.length,
+        have_confirm: confirm.length
+      }
+    };
+  }
+
+  const rawSetups = [];
+
+  const trendPullback = detectTrendPullbackSetup(base, confirm);
+  if (trendPullback) rawSetups.push(trendPullback);
+
+  const breakoutContinuation = detectBreakoutContinuationSetup(base, confirm);
+  if (breakoutContinuation) rawSetups.push(breakoutContinuation);
+
+  const reversalExhaustion = detectReversalExhaustionSetup(base, confirm);
+  if (reversalExhaustion) rawSetups.push(reversalExhaustion);
+
+  let router = null;
+  try {
+    router = await fetchMarketRegime(env, symbol, BASE_TF, 80);
+  } catch (e) {
+    router = {
+      ok: false,
+      error: String(e?.message || e),
+      preferred_setup: null,
+      allowed_setups: [
+        SETUP_TREND_PULLBACK,
+        SETUP_BREAKOUT_CONTINUATION,
+        SETUP_REVERSAL_EXHAUSTION
+      ],
+      blocked_setups: [],
+      setup_bias: {},
+      regime: null,
+      regime_confidence: null,
+      confidence_tier: "UNKNOWN",
+      route_notes: ["router_unavailable_fallback_to_unrouted_engine"],
+      router_version: null,
+    };
+  }
+
+  if (!rawSetups.length) {
+    const out = buildNoSetupResponse(symbol, {
+      trend: getTrendFeatures(base),
+      breakout: getBreakoutFeatures(base),
+      pullback: getPullbackFeatures(base),
+      reversal: getReversalFeatures(base)
+    });
+    out.debug.router = {
+      regime: router?.regime || null,
+      regime_confidence: router?.regime_confidence ?? null,
+      preferred_setup: router?.preferred_setup || null,
+      allowed_setups: router?.allowed_setups || [],
+      blocked_setups: router?.blocked_setups || [],
+      setup_bias: router?.setup_bias || {},
+      confidence_tier: router?.confidence_tier || null,
+      route_notes: router?.route_notes || [],
+      router_version: router?.router_version || null,
+      router_ok: !!router?.ok,
+      router_error: router?.ok === false ? router?.error || null : null,
+    };
+    return out;
+  }
+
+  const routed = applyRouterDecision(rawSetups, router);
+  const top = routed.top;
+
+  if (!top) {
+    return buildNoSetupResponse(symbol, { router_error: "router_ranking_empty" });
+  }
+
+  if (top.blocked_by_router) {
+    return buildBlockedSetupResponse(symbol, minConf, top, routed.setups, routed.router_meta);
+  }
+
+  let mtf = null;
+  try {
+    mtf = await fetchMTFConfirm(env, symbol, top.setup, top.side);
+  } catch (e) {
+    mtf = {
+      ok: false,
+      error: String(e?.message || e),
+      mtf_status: null,
+      mtf_score: null,
+      notes: ["mtf_unavailable_fallback_to_regime_routed_engine"],
+      frames: null,
+      version: null,
+    };
+  }
+
+  let finalTop = applyMTFDecision(top, mtf);
+  if (finalTop.mtf_state === "REJECTED" && shouldSoftBypassGoldMTF(top, mtf)) {
+    finalTop = applyGoldMTFSoftBypass(top, mtf);
+  }
+  const rescored = [finalTop, ...routed.setups.filter(x => x.setup !== top.setup || x.side !== top.side)];
+
+  if (finalTop.mtf_state === "REJECTED" && !finalTop.mtf_soft_bypass) {
+    return buildBlockedSetupResponse(symbol, minConf, finalTop, rescored, routed.router_meta, finalTop.mtf);
+  }
+
+  if (!finalTop.mtf_actionable || (finalTop.final_score ?? finalTop.routed_score ?? finalTop.score) < minConf) {
+    return buildWeakSetupResponse(symbol, minConf, finalTop, rescored, routed.router_meta, finalTop.mtf);
+  }
+
+  const risk = buildRisk(finalTop.entry, finalTop.atr, finalTop.side, symbol);
+  return buildReadySetupResponse(symbol, minConf, finalTop, rescored, risk, routed.router_meta, finalTop.mtf);
+}
+
+async function buildReport(env, symbol) {
+  const base = await fetchCandles(env, symbol, BASE_TF, 220);
+  if (base.length < 80) {
+    return { ok: false, symbol, error: "Not enough candle history yet" };
+  }
+
+  const closes = base.map(c => c.c);
+  const e20 = ema(closes.slice(-120), 20);
+  const e50 = ema(closes.slice(-160), 50);
+  const r = rsi(closes.slice(-160), 14);
+  const a = atr(base.slice(-120), 14);
+  const lastBar = last(base);
+
+  let bias = "NEUTRAL";
+  if (e20 != null && e50 != null && lastBar.c > e20 && e20 > e50) bias = "BULLISH";
+  if (e20 != null && e50 != null && lastBar.c < e20 && e20 < e50) bias = "BEARISH";
+
+  const recent = base.slice(-20);
+  const resistance = Math.max(...recent.map(c => c.h));
+  const support = Math.min(...recent.map(c => c.l));
+
+  return {
+    ok: true,
+    symbol,
+    tf: BASE_TF,
+    report: {
+      bias,
+      price: round(lastBar.c, 6),
+      support: round(support, 6),
+      resistance: round(resistance, 6),
+      atr: round(a, 6),
+      rsi: round(r, 2),
+      ema20: round(e20, 6),
+      ema50: round(e50, 6),
+      note: "Stateless live analysis from bex-candles",
+    },
+  };
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeaders });
+    }
+
+    const url = new URL(request.url);
+    const minConf = getMinConfidence(url, env);
+
+    if (url.pathname === "/") {
+      return text("BEX Signal Engine (3-Setup + Regime + MTF v3.0) Running");
+    }
+
+    if (url.pathname === "/health") {
+      return json({
+        ok: true,
+        worker: "bex-signal-engine",
+        now: Date.now(),
+        min_confidence: minConf,
+        market_regime_base: marketRegimeBase(env),
+        has_MARKET_REGIME_service_binding: !!env.MARKET_REGIME,
+        mtf_base: mtfBase(env),
+        has_MTF_ENGINE_service_binding: !!env.MTF_ENGINE,
+        candles_base: candlesBase(env),
+        has_CANDLES_service_binding: !!env.CANDLES
+      });
+    }
+
+    if (url.pathname === "/debug") {
+      return json({
+        ok: true,
+        worker: "bex-signal-engine",
+        mode: "stateless",
+        candles_base: candlesBase(env),
+        market_regime_base: marketRegimeBase(env),
+        has_CANDLES_service_binding: !!env.CANDLES,
+        has_MARKET_REGIME_service_binding: !!env.MARKET_REGIME,
+        mtf_base: mtfBase(env),
+        has_MTF_ENGINE_service_binding: !!env.MTF_ENGINE,
+        has_DB_binding: !!env.DB,
+        base_tf: BASE_TF,
+        confirm_tf: CONFIRM_TF,
+        default_symbols: DEFAULT_SYMBOLS,
+        need_base: NEED_BASE,
+        need_confirm: NEED_CONFIRM,
+        min_confidence: minConf,
+        live_default_min_confidence: Number(env.MIN_CONFIDENCE) || DEFAULT_MIN_CONF,
+        test_default_min_confidence: Number(env.TEST_MIN_CONFIDENCE) || DEFAULT_TEST_MIN_CONF,
+        setups: [
+          SETUP_TREND_PULLBACK,
+          SETUP_BREAKOUT_CONTINUATION,
+          SETUP_REVERSAL_EXHAUSTION
+        ]
+      });
+    }
+
+    if (url.pathname === "/run" || url.pathname === "/latest") {
+      try {
+        const symbols = parseSymbols(url);
+        const out = [];
+        for (const sym of symbols) out.push(await buildSignal(env, sym, minConf));
+        return json({ ok: true, mode: "multi", count: out.length, min_confidence: minConf, results: out });
+      } catch (e) {
+        return json({ ok: false, error: String(e?.stack || e) }, 500);
+      }
+    }
+
+    if (url.pathname === "/report") {
+      try {
+        const symbols = parseSymbols(url);
+        const out = [];
+        for (const sym of symbols) out.push(await buildReport(env, sym));
+        return json({ ok: true, mode: "multi", count: out.length, min_confidence: minConf, results: out });
+      } catch (e) {
+        return json({ ok: false, error: String(e?.stack || e) }, 500);
+      }
+    }
+
+    return json({ ok: false, error: "Not found", path: url.pathname }, 404);
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(Promise.resolve());
+  },
+};
+

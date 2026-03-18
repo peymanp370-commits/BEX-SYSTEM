@@ -1,0 +1,461 @@
+<script type="module">
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    try {
+      if (request.method === "OPTIONS") {
+        return new Response(null, {
+          status: 204,
+          headers: corsHeaders()
+        });
+      }
+
+      await ensureTables(env);
+
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-mt5-history-ingest",
+          version: "v7.4-attribution-sync-full",
+          hasDB: !!env.DB,
+          hasTRACKER: !!env.TRACKER,
+          token_required: !!env.INGEST_TOKEN,
+          endpoints: ["/health", "/ingest", "/history", "/stats"]
+        });
+      }
+
+      if (url.pathname === "/ingest") {
+        authorize(request, env, url);
+
+        const payload = await safeJson(request);
+        const trades = normalizeTrades(payload);
+
+        let inserted = 0;
+        let updated = 0;
+        const details = [];
+
+        for (const raw of trades) {
+          const norm = normalizeTrade(raw);
+          if (!norm.ok) {
+            details.push({ ok: false, error: norm.error, raw });
+            continue;
+          }
+
+          const action = await upsertTrade(env, norm.trade);
+          if (action === "inserted") inserted++;
+          if (action === "updated") updated++;
+
+          if (env.TRACKER && norm.trade.signal_id) {
+            try {
+              await env.TRACKER.fetch("https://tracker/execution/update", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  signal_id: norm.trade.signal_id,
+                  execution_state: norm.trade.execution_state,
+                  lifecycle_state: norm.trade.lifecycle_state,
+                  mt5_ticket: norm.trade.deal_id,
+                  outcome_type: norm.trade.outcome_type,
+                  pnl: norm.trade.pnl_net,
+                  close_time: norm.trade.close_time
+                })
+              });
+            } catch (err) {
+              details.push({
+                ok: true,
+                deal_id: norm.trade.deal_id,
+                tracker_update: "failed",
+                tracker_error: err?.message || String(err)
+              });
+            }
+          }
+
+          details.push({
+            ok: true,
+            action,
+            deal_id: norm.trade.deal_id,
+            symbol: norm.trade.symbol,
+            signal_id: norm.trade.signal_id,
+            execution_state: norm.trade.execution_state,
+            lifecycle_state: norm.trade.lifecycle_state,
+            outcome_type: norm.trade.outcome_type,
+            pnl_net: norm.trade.pnl_net
+          });
+        }
+
+        return json({
+          ok: true,
+          inserted,
+          updated,
+          accepted: inserted + updated,
+          rejected: details.filter(x => !x.ok).length,
+          details
+        });
+      }
+
+      if (url.pathname === "/history") {
+        const symbol = normalizeText(url.searchParams.get("symbol"));
+        const signalId = normalizeText(url.searchParams.get("signal_id"));
+        const executionState = normalizeText(url.searchParams.get("execution_state"));
+        const lifecycleState = normalizeText(url.searchParams.get("lifecycle_state"));
+        const outcomeType = normalizeText(url.searchParams.get("outcome_type"));
+        const limit = clampInt(url.searchParams.get("limit"), 100, 1, 1000);
+
+        const clauses = [];
+        const binds = [];
+
+        if (symbol) {
+          clauses.push("symbol = ?");
+          binds.push(symbol);
+        }
+        if (signalId) {
+          clauses.push("signal_id = ?");
+          binds.push(signalId);
+        }
+        if (executionState) {
+          clauses.push("execution_state = ?");
+          binds.push(executionState);
+        }
+        if (lifecycleState) {
+          clauses.push("lifecycle_state = ?");
+          binds.push(lifecycleState);
+        }
+        if (outcomeType) {
+          clauses.push("outcome_type = ?");
+          binds.push(outcomeType);
+        }
+
+        const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+        const rows = await env.DB.prepare(`
+          SELECT
+            deal_id,
+            symbol,
+            entry_side_real,
+            closing_deal_side,
+            entry_price,
+            exit_price,
+            sl,
+            tp,
+            pnl_net,
+            signal_id,
+            execution_state,
+            lifecycle_state,
+            outcome_type,
+            mfe,
+            mae,
+            time_to_profit,
+            time_to_loss,
+            open_time,
+            close_time,
+            synced_at,
+            raw_json
+          FROM mt5_trade_history
+          ${where}
+          ORDER BY close_time DESC, deal_id DESC
+          LIMIT ?
+        `).bind(...binds, limit).all();
+
+        return json({
+          ok: true,
+          count: rows.results?.length || 0,
+          trades: rows.results || []
+        });
+      }
+
+      if (url.pathname === "/stats") {
+        const days = clampInt(url.searchParams.get("days"), 30, 1, 3650);
+        const since = Date.now() - days * 24 * 60 * 60 * 1000;
+
+        const total = await env.DB.prepare(`
+          SELECT
+            COUNT(*) AS total_trades,
+            SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END) AS losses,
+            SUM(CASE WHEN ABS(COALESCE(pnl_net, 0)) < 0.01 THEN 1 ELSE 0 END) AS scratches,
+            AVG(pnl_net) AS avg_pnl_net,
+            SUM(pnl_net) AS total_pnl_net,
+            MAX(close_time) AS last_close_time
+          FROM mt5_trade_history
+          WHERE close_time >= ?
+        `).bind(since).first();
+
+        const bySymbol = await env.DB.prepare(`
+          SELECT
+            symbol,
+            COUNT(*) AS trades,
+            SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END) AS losses,
+            SUM(CASE WHEN ABS(COALESCE(pnl_net, 0)) < 0.01 THEN 1 ELSE 0 END) AS scratches,
+            AVG(pnl_net) AS avg_pnl_net,
+            SUM(pnl_net) AS total_pnl_net
+          FROM mt5_trade_history
+          WHERE close_time >= ?
+          GROUP BY symbol
+          ORDER BY total_pnl_net DESC, trades DESC
+        `).bind(since).all();
+
+        return json({
+          ok: true,
+          days,
+          summary: total || {},
+          by_symbol: bySymbol.results || []
+        });
+      }
+
+      return json({ ok: false, error: "Not found", path: url.pathname }, 404);
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+};
+
+async function ensureTables(env) {
+  if (!env.DB) throw new Error("Missing DB binding");
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS mt5_trade_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      deal_id TEXT NOT NULL UNIQUE,
+      symbol TEXT NOT NULL,
+      entry_side_real TEXT,
+      closing_deal_side TEXT,
+      entry_price REAL,
+      exit_price REAL,
+      sl REAL,
+      tp REAL,
+      pnl_net REAL,
+      signal_id TEXT,
+      execution_state TEXT,
+      lifecycle_state TEXT,
+      outcome_type TEXT,
+      mfe REAL,
+      mae REAL,
+      time_to_profit INTEGER,
+      time_to_loss INTEGER,
+      open_time INTEGER,
+      close_time INTEGER,
+      synced_at INTEGER,
+      raw_json TEXT
+    )
+  `).run();
+
+  const columns = [
+    "signal_id TEXT",
+    "execution_state TEXT",
+    "lifecycle_state TEXT",
+    "outcome_type TEXT",
+    "mfe REAL",
+    "mae REAL",
+    "time_to_profit INTEGER",
+    "time_to_loss INTEGER",
+    "synced_at INTEGER",
+    "raw_json TEXT"
+  ];
+
+  for (const col of columns) {
+    await tryAddColumn(env.DB, "mt5_trade_history", col);
+  }
+
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_close_time ON mt5_trade_history(close_time DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_signal_id ON mt5_trade_history(signal_id)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_symbol_close_time ON mt5_trade_history(symbol, close_time DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_execution_state ON mt5_trade_history(execution_state)`).run();
+}
+
+async function tryAddColumn(db, table, columnDef) {
+  try {
+    await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${columnDef}`).run();
+  } catch (err) {
+    const msg = String(err?.message || err).toLowerCase();
+    if (msg.includes("duplicate column") || msg.includes("already exists")) return;
+    throw err;
+  }
+}
+
+function normalizeTrades(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.trades)) return payload.trades;
+  if (payload && typeof payload === "object") return [payload];
+  return [];
+}
+
+function normalizeTrade(t) {
+  const dealId = normalizeText(t?.deal_id || t?.ticket || t?.mt5_ticket || t?.id);
+  const symbol = normalizeText(t?.symbol);
+  if (!dealId) return { ok: false, error: "missing_deal_id" };
+  if (!symbol) return { ok: false, error: "missing_symbol" };
+
+  const pnl = toNum(t?.pnl_net ?? t?.pnl ?? 0);
+  let outcome = normalizeText(t?.outcome_type || t?.final_trade_result);
+
+  if (!outcome) {
+    outcome = "SCRATCH";
+    if (pnl > 0.0000001) outcome = "WIN";
+    if (pnl < -0.0000001) outcome = "LOSS";
+  }
+
+  return {
+    ok: true,
+    trade: {
+      deal_id: dealId,
+      symbol,
+      entry_side_real: normalizeText(t?.entry_side_real || t?.side),
+      closing_deal_side: normalizeText(t?.closing_deal_side || t?.close_side),
+      entry_price: toNum(t?.entry_price),
+      exit_price: toNum(t?.exit_price),
+      sl: toNum(t?.sl),
+      tp: toNum(t?.tp),
+      pnl_net: pnl,
+      signal_id: normalizeText(t?.signal_id),
+      execution_state: normalizeText(t?.execution_state) || "FILLED",
+      lifecycle_state: normalizeText(t?.lifecycle_state) || "closed",
+      outcome_type: outcome,
+      mfe: toNum(t?.mfe),
+      mae: toNum(t?.mae),
+      time_to_profit: toInt(t?.time_to_profit),
+      time_to_loss: toInt(t?.time_to_loss),
+      open_time: toInt(t?.open_time),
+      close_time: toInt(t?.close_time) || Date.now(),
+      synced_at: Date.now(),
+      raw_json: JSON.stringify(t || {})
+    }
+  };
+}
+
+async function upsertTrade(env, t) {
+  const existing = await env.DB.prepare(`
+    SELECT deal_id
+    FROM mt5_trade_history
+    WHERE deal_id = ?
+    LIMIT 1
+  `).bind(t.deal_id).first();
+
+  await env.DB.prepare(`
+    INSERT INTO mt5_trade_history (
+      deal_id,
+      symbol,
+      entry_side_real,
+      closing_deal_side,
+      entry_price,
+      exit_price,
+      sl,
+      tp,
+      pnl_net,
+      signal_id,
+      execution_state,
+      lifecycle_state,
+      outcome_type,
+      mfe,
+      mae,
+      time_to_profit,
+      time_to_loss,
+      open_time,
+      close_time,
+      synced_at,
+      raw_json
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(deal_id) DO UPDATE SET
+      symbol = excluded.symbol,
+      entry_side_real = excluded.entry_side_real,
+      closing_deal_side = excluded.closing_deal_side,
+      entry_price = excluded.entry_price,
+      exit_price = excluded.exit_price,
+      sl = excluded.sl,
+      tp = excluded.tp,
+      pnl_net = excluded.pnl_net,
+      signal_id = excluded.signal_id,
+      execution_state = excluded.execution_state,
+      lifecycle_state = excluded.lifecycle_state,
+      outcome_type = excluded.outcome_type,
+      mfe = excluded.mfe,
+      mae = excluded.mae,
+      time_to_profit = excluded.time_to_profit,
+      time_to_loss = excluded.time_to_loss,
+      open_time = excluded.open_time,
+      close_time = excluded.close_time,
+      synced_at = excluded.synced_at,
+      raw_json = excluded.raw_json
+  `).bind(
+    t.deal_id,
+    t.symbol,
+    t.entry_side_real,
+    t.closing_deal_side,
+    t.entry_price,
+    t.exit_price,
+    t.sl,
+    t.tp,
+    t.pnl_net,
+    t.signal_id,
+    t.execution_state,
+    t.lifecycle_state,
+    t.outcome_type,
+    t.mfe,
+    t.mae,
+    t.time_to_profit,
+    t.time_to_loss,
+    t.open_time,
+    t.close_time,
+    t.synced_at,
+    t.raw_json
+  ).run();
+
+  return existing ? "updated" : "inserted";
+}
+
+function authorize(request, env, url) {
+  const token = url.searchParams.get("token") || request.headers.get("x-ingest-token");
+  if (env.INGEST_TOKEN && token !== env.INGEST_TOKEN) {
+    throw new Error("Unauthorized");
+  }
+}
+
+async function safeJson(request) {
+  try {
+    return await request.json();
+  } catch {
+    return null;
+  }
+}
+
+function normalizeText(v) {
+  const s = String(v || "").trim();
+  return s || null;
+}
+
+function toNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function toInt(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n) : null;
+}
+
+function clampInt(v, fallback, min, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, x-ingest-token",
+    "Access-Control-Max-Age": "86400"
+  };
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...corsHeaders()
+    }
+  });
+}
+</script>

@@ -1,0 +1,350 @@
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    try {
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-accuracy-engine",
+          now: Date.now(),
+          hasDB: !!env.DB,
+          architecture: "outcome-aware-15m",
+          endpoints: ["/health", "/run", "/stats"]
+        });
+      }
+
+      if (url.pathname === "/run") {
+        const result = await runAccuracyEngine(env);
+        return json({ ok: true, mode: "manual", ...result });
+      }
+
+      if (url.pathname === "/stats") {
+        await ensureTables(env);
+        const rows = await env.DB.prepare(`
+          SELECT
+            symbol,
+            signal,
+            COALESCE(sample_total, total, 0) AS sample_total,
+            COALESCE(resolved_total, total, 0) AS resolved_total,
+            COALESCE(wins, 0) AS wins,
+            COALESCE(losses, 0) AS losses,
+            COALESCE(flats, 0) AS flats,
+            COALESCE(ambiguous, 0) AS ambiguous,
+            COALESCE(time_exits, 0) AS time_exits,
+            COALESCE(tp_hits, 0) AS tp_hits,
+            COALESCE(sl_hits, 0) AS sl_hits,
+            COALESCE(winrate, win_rate, 0) AS winrate,
+            COALESCE(avg_move_15m, avg_pnl) AS avg_move_15m,
+            avg_mfe_15m,
+            avg_mae_15m,
+            COALESCE(expectancy_score, 0) AS expectancy_score,
+            updated_at
+          FROM signal_stats
+          ORDER BY expectancy_score DESC, winrate DESC, resolved_total DESC, symbol ASC, signal ASC
+        `).all();
+
+        return json({ ok: true, count: rows.results?.length || 0, stats: rows.results || [] });
+      }
+
+      return json({ ok: true, worker: "bex-accuracy-engine", endpoints: ["/health", "/run", "/stats"] });
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runAccuracyEngine(env));
+  }
+};
+
+async function runAccuracyEngine(env) {
+  await ensureTables(env);
+
+  const rows = await env.DB.prepare(`
+    SELECT
+      symbol,
+      signal,
+      COUNT(*) AS sample_total,
+      SUM(CASE WHEN COALESCE(outcome_15m, '') != 'BOTH_TOUCHED_AMBIGUOUS' THEN 1 ELSE 0 END) AS resolved_total,
+      SUM(CASE
+        WHEN outcome_15m = 'TP_HIT' THEN 1
+        WHEN outcome_15m = 'TIME_EXIT' AND LOWER(COALESCE(result_15m, '')) = 'win' THEN 1
+        ELSE 0
+      END) AS wins,
+      SUM(CASE
+        WHEN outcome_15m = 'SL_HIT' THEN 1
+        WHEN outcome_15m = 'TIME_EXIT' AND LOWER(COALESCE(result_15m, '')) = 'loss' THEN 1
+        ELSE 0
+      END) AS losses,
+      SUM(CASE
+        WHEN outcome_15m = 'TIME_EXIT' AND LOWER(COALESCE(result_15m, '')) = 'flat' THEN 1
+        ELSE 0
+      END) AS flats,
+      SUM(CASE WHEN outcome_15m = 'BOTH_TOUCHED_AMBIGUOUS' THEN 1 ELSE 0 END) AS ambiguous,
+      SUM(CASE WHEN outcome_15m = 'TIME_EXIT' THEN 1 ELSE 0 END) AS time_exits,
+      SUM(CASE WHEN outcome_15m = 'TP_HIT' THEN 1 ELSE 0 END) AS tp_hits,
+      SUM(CASE WHEN outcome_15m = 'SL_HIT' THEN 1 ELSE 0 END) AS sl_hits,
+      AVG(move_15m) AS avg_move_15m,
+      AVG(mfe_15m) AS avg_mfe_15m,
+      AVG(mae_15m) AS avg_mae_15m
+    FROM signal_results
+    GROUP BY symbol, signal
+    HAVING COUNT(*) > 0
+  `).all();
+
+  const raw = rows.results || [];
+  const stats = [];
+  const now = Date.now();
+
+  for (const row of raw) {
+    const sampleTotal = toInt(row.sample_total);
+    const resolvedTotal = toInt(row.resolved_total);
+    const wins = toInt(row.wins);
+    const losses = toInt(row.losses);
+    const flats = toInt(row.flats);
+    const ambiguous = toInt(row.ambiguous);
+    const timeExits = toInt(row.time_exits);
+    const tpHits = toInt(row.tp_hits);
+    const slHits = toInt(row.sl_hits);
+    const winrate = resolvedTotal > 0 ? round((wins / resolvedTotal) * 100, 2) : 0;
+    const avgMove15m = toNullableNumber(row.avg_move_15m);
+    const avgMfe15m = toNullableNumber(row.avg_mfe_15m);
+    const avgMae15m = toNullableNumber(row.avg_mae_15m);
+    const expectancyScore = calcExpectancyScore({
+      winrate,
+      avgMove15m,
+      avgMfe15m,
+      avgMae15m,
+      resolvedTotal,
+      ambiguous,
+      sampleTotal
+    });
+
+    stats.push({
+      symbol: String(row.symbol || "").toUpperCase().trim(),
+      signal: String(row.signal || "").toUpperCase().trim(),
+      total: sampleTotal,
+      sample_total: sampleTotal,
+      resolved_total: resolvedTotal,
+      wins,
+      losses,
+      flats,
+      ambiguous,
+      time_exits: timeExits,
+      tp_hits: tpHits,
+      sl_hits: slHits,
+      winrate,
+      win_rate: winrate,
+      avg_move_15m: avgMove15m,
+      avg_pnl: avgMove15m,
+      avg_mfe_15m: avgMfe15m,
+      avg_mae_15m: avgMae15m,
+      expectancy_score: expectancyScore,
+      updated_at: now
+    });
+  }
+
+  for (const s of stats) {
+    await env.DB.prepare(`
+      INSERT INTO signal_stats (
+        symbol,
+        signal,
+        total,
+        sample_total,
+        resolved_total,
+        wins,
+        losses,
+        flats,
+        ambiguous,
+        time_exits,
+        tp_hits,
+        sl_hits,
+        winrate,
+        win_rate,
+        avg_move_15m,
+        avg_pnl,
+        avg_mfe_15m,
+        avg_mae_15m,
+        expectancy_score,
+        updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(symbol, signal) DO UPDATE SET
+        total = excluded.total,
+        sample_total = excluded.sample_total,
+        resolved_total = excluded.resolved_total,
+        wins = excluded.wins,
+        losses = excluded.losses,
+        flats = excluded.flats,
+        ambiguous = excluded.ambiguous,
+        time_exits = excluded.time_exits,
+        tp_hits = excluded.tp_hits,
+        sl_hits = excluded.sl_hits,
+        winrate = excluded.winrate,
+        win_rate = excluded.win_rate,
+        avg_move_15m = excluded.avg_move_15m,
+        avg_pnl = excluded.avg_pnl,
+        avg_mfe_15m = excluded.avg_mfe_15m,
+        avg_mae_15m = excluded.avg_mae_15m,
+        expectancy_score = excluded.expectancy_score,
+        updated_at = excluded.updated_at
+    `).bind(
+      s.symbol,
+      s.signal,
+      s.total,
+      s.sample_total,
+      s.resolved_total,
+      s.wins,
+      s.losses,
+      s.flats,
+      s.ambiguous,
+      s.time_exits,
+      s.tp_hits,
+      s.sl_hits,
+      s.winrate,
+      s.win_rate,
+      s.avg_move_15m,
+      s.avg_pnl,
+      s.avg_mfe_15m,
+      s.avg_mae_15m,
+      s.expectancy_score,
+      s.updated_at
+    ).run();
+  }
+
+  return { updated: stats.length, stats };
+}
+
+async function ensureTables(env) {
+  if (!env.DB) throw new Error("Missing DB binding");
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS signal_stats (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL,
+      signal TEXT NOT NULL,
+      total INTEGER NOT NULL DEFAULT 0,
+      sample_total INTEGER NOT NULL DEFAULT 0,
+      resolved_total INTEGER NOT NULL DEFAULT 0,
+      wins INTEGER NOT NULL DEFAULT 0,
+      losses INTEGER NOT NULL DEFAULT 0,
+      flats INTEGER NOT NULL DEFAULT 0,
+      ambiguous INTEGER NOT NULL DEFAULT 0,
+      time_exits INTEGER NOT NULL DEFAULT 0,
+      tp_hits INTEGER NOT NULL DEFAULT 0,
+      sl_hits INTEGER NOT NULL DEFAULT 0,
+      winrate REAL NOT NULL DEFAULT 0,
+      win_rate REAL NOT NULL DEFAULT 0,
+      avg_move_15m REAL,
+      avg_pnl REAL,
+      avg_mfe_15m REAL,
+      avg_mae_15m REAL,
+      expectancy_score REAL NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(symbol, signal)
+    )
+  `).run();
+
+  const alterStatements = [
+    `ALTER TABLE signal_stats ADD COLUMN total INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN sample_total INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN resolved_total INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN wins INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN losses INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN flats INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN ambiguous INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN time_exits INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN tp_hits INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN sl_hits INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN winrate REAL NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN win_rate REAL NOT NULL DEFAULT 0`,
+    `ALTER TABLE signal_stats ADD COLUMN avg_move_15m REAL`,
+    `ALTER TABLE signal_stats ADD COLUMN avg_pnl REAL`,
+    `ALTER TABLE signal_stats ADD COLUMN avg_mfe_15m REAL`,
+    `ALTER TABLE signal_stats ADD COLUMN avg_mae_15m REAL`,
+    `ALTER TABLE signal_stats ADD COLUMN expectancy_score REAL NOT NULL DEFAULT 0`
+  ];
+
+  for (const sql of alterStatements) {
+    try {
+      await env.DB.prepare(sql).run();
+    } catch (_) {}
+  }
+
+  await env.DB.prepare(`
+    CREATE INDEX IF NOT EXISTS idx_signal_stats_symbol_signal
+    ON signal_stats(symbol, signal)
+  `).run();
+}
+
+function calcExpectancyScore({ winrate, avgMove15m, avgMfe15m, avgMae15m, resolvedTotal, ambiguous, sampleTotal }) {
+  const wr = clamp01(Number(winrate || 0) / 100);
+  const moveScore = normalizeMove(avgMove15m);
+  const mfeScore = normalizePositive(avgMfe15m, 20);
+  const maePenalty = normalizeNegative(avgMae15m, 20);
+  const sampleScore = Math.min(Number(resolvedTotal || 0) / 20, 1);
+  const ambiguityPenalty = sampleTotal > 0 ? Math.min((Number(ambiguous || 0) / sampleTotal) * 0.25, 0.25) : 0;
+
+  return round(
+    clamp01(
+      (wr * 0.45) +
+      (moveScore * 0.2) +
+      (mfeScore * 0.15) +
+      (maePenalty * 0.1) +
+      (sampleScore * 0.1) -
+      ambiguityPenalty
+    ),
+    4
+  );
+}
+
+function normalizeMove(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0.5;
+  const clipped = Math.max(-20, Math.min(20, n));
+  return round((clipped + 20) / 40, 4);
+}
+
+function normalizePositive(v, cap) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return round(Math.min(n / cap, 1), 4);
+}
+
+function normalizeNegative(v, cap) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0.5;
+  const adverse = Math.abs(Math.min(n, 0));
+  return round(1 - Math.min(adverse / cap, 1), 4);
+}
+
+function clamp01(x) {
+  const n = Number(x);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1, n));
+}
+
+function toInt(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.trunc(n) : 0;
+}
+
+function toNullableNumber(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? round(n, 4) : null;
+}
+
+function round(n, digits = 4) {
+  const p = 10 ** digits;
+  return Math.round(Number(n) * p) / p;
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store"
+    }
+  });
+}

@@ -1,0 +1,184 @@
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    try {
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-macro-brain",
+          now: Date.now(),
+          hasDB: !!env.DB,
+          hasPRICES: !!env.PRICES
+        });
+      }
+
+      if (url.pathname === "/run") {
+        const symbol = (url.searchParams.get("symbol") || "XAUUSD").toUpperCase().trim();
+
+        const macro = await buildMacroSummary(env, symbol);
+
+        return json({
+          ok: true,
+          symbol,
+          bias: macro.bias,
+          macro_bias: macro.bias,
+          confidence: macro.confidence,
+          notes: macro.notes,
+          details: macro.details
+        });
+      }
+
+      return json({
+        ok: false,
+        error: "Not found",
+        path: url.pathname,
+        endpoints: ["/health", "/run"]
+      }, 404);
+    } catch (err) {
+      return json({
+        ok: false,
+        error: err?.message || String(err)
+      }, 500);
+    }
+  }
+};
+
+async function buildMacroSummary(env, symbol) {
+  const prices = await fetchPrices(env);
+
+  const broadUsdIndex = num(prices?.DXY?.price ?? prices?.DXY);
+  const us10y = num(prices?.US10Y?.price ?? prices?.US10Y);
+  const usdcad = num(prices?.USDCAD?.price ?? prices?.USDCAD);
+
+  const notes = [];
+  let score = 0;
+
+  const isGoldLike = symbol === "XAUUSD" || symbol === "XAUCAD";
+  const isSilverLike = symbol === "XAGUSD" || symbol === "XAGCAD";
+  const isMetal = isGoldLike || isSilverLike;
+  const isCadPair = symbol.endsWith("CAD");
+
+  if (!isMetal) {
+    return {
+      bias: "NEUTRAL",
+      confidence: 50,
+      notes: ["macro_not_configured_for_symbol"],
+      details: {
+        broad_usd_index: Number.isFinite(broadUsdIndex) ? round(broadUsdIndex, 4) : null,
+        us10y: Number.isFinite(us10y) ? round(us10y, 4) : null,
+        usdcad: Number.isFinite(usdcad) ? round(usdcad, 4) : null
+      }
+    };
+  }
+
+  if (Number.isFinite(broadUsdIndex)) {
+    if (broadUsdIndex >= 116) {
+      score -= 2;
+      notes.push("broad_usd_index_strong_headwind_for_metals");
+    } else if (broadUsdIndex <= 112) {
+      score += 2;
+      notes.push("broad_usd_index_soft_supportive_for_metals");
+    } else {
+      notes.push("broad_usd_index_neutral");
+    }
+  } else {
+    notes.push("broad_usd_index_unavailable");
+  }
+
+  if (Number.isFinite(us10y)) {
+    if (us10y >= 4.35) {
+      score -= 2;
+      notes.push("yields_high_headwind_for_metals");
+    } else if (us10y <= 4.0) {
+      score += 2;
+      notes.push("yields_soft_supportive_for_metals");
+    } else {
+      notes.push("yields_neutral");
+    }
+  } else {
+    notes.push("yields_unavailable");
+  }
+
+  if (isCadPair) {
+    if (Number.isFinite(usdcad)) {
+      if (usdcad >= 1.39) {
+        score += 1;
+        notes.push("usdcad_supportive_for_cad_quoted_metals");
+      } else if (usdcad <= 1.355) {
+        score -= 1;
+        notes.push("usdcad_soft_headwind_for_cad_quoted_metals");
+      } else {
+        notes.push("usdcad_neutral");
+      }
+    } else {
+      notes.push("usdcad_unavailable");
+    }
+  }
+
+  if (isSilverLike) {
+    notes.push("silver_macro_profile_more_reactive");
+  }
+
+  let bias = "NEUTRAL";
+
+  if (score >= 2) {
+    if (isGoldLike) bias = "BULLISH_GOLD";
+    else if (isSilverLike) bias = "BULLISH_SILVER";
+  } else if (score <= -2) {
+    if (isGoldLike) bias = "BEARISH_GOLD";
+    else if (isSilverLike) bias = "BEARISH_SILVER";
+  }
+
+  const confidence = clamp(50 + Math.abs(score) * 8, 40, 74);
+
+  return {
+    bias,
+    confidence,
+    notes,
+    details: {
+      broad_usd_index: Number.isFinite(broadUsdIndex) ? round(broadUsdIndex, 4) : null,
+      us10y: Number.isFinite(us10y) ? round(us10y, 4) : null,
+      usdcad: Number.isFinite(usdcad) ? round(usdcad, 4) : null
+    }
+  };
+}
+
+async function fetchPrices(env) {
+  if (env.PRICES && typeof env.PRICES.fetch === "function") {
+    const r = await env.PRICES.fetch(
+      new Request("https://internal/api/prices", {
+        headers: { accept: "application/json" }
+      })
+    );
+    const data = await r.json();
+    if (data?.ok === false) throw new Error(data?.error || "prices fetch failed");
+    return data;
+  }
+
+  throw new Error("PRICES binding missing");
+}
+
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function clamp(n, lo, hi) {
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function round(n, d = 4) {
+  const p = 10 ** d;
+  return Math.round(Number(n) * p) / p;
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store"
+    }
+  });
+}

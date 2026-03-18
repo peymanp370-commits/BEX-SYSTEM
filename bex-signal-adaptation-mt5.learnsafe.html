@@ -1,0 +1,387 @@
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const method = (request.method || "GET").toUpperCase();
+
+    try {
+      if (!env.DB) throw new Error("Missing DB binding");
+      await ensureTables(env.DB);
+
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-signal-adaptation-mt5-v3-learnsafe",
+          hasDB: !!env.DB,
+          mode: "shadow",
+          hard_blocking: false,
+          policy: POLICY,
+          methods: {
+            learn: ["GET", "POST"],
+            stats: ["GET"]
+          },
+          endpoints: ["/health", "/learn", "/stats"]
+        });
+      }
+
+      if (url.pathname === "/learn") {
+        if (method !== "GET" && method !== "POST") {
+          return json({ ok: false, error: "Method not allowed" }, 405);
+        }
+
+        const days = clampInt(url.searchParams.get("days"), 90, 1, 3650);
+        const since = Date.now() - days * 24 * 60 * 60 * 1000;
+
+        const rows = await env.DB.prepare(`
+          SELECT
+            UPPER(TRIM(symbol)) AS symbol,
+            UPPER(TRIM(entry_side_real)) AS entry_side_real,
+            COUNT(*) AS trades,
+            SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END) AS losses,
+            SUM(CASE WHEN pnl_net = 0 THEN 1 ELSE 0 END) AS flats,
+            AVG(pnl_net) AS avg_pnl,
+            SUM(pnl_net) AS total_pnl,
+            AVG(CASE WHEN pnl_net > 0 THEN pnl_net END) AS avg_win,
+            AVG(CASE WHEN pnl_net < 0 THEN pnl_net END) AS avg_loss,
+            MAX(close_time) AS last_close_time
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+            AND COALESCE(TRIM(symbol), '') != ''
+            AND COALESCE(TRIM(entry_side_real), '') != ''
+          GROUP BY UPPER(TRIM(symbol)), UPPER(TRIM(entry_side_real))
+          ORDER BY symbol ASC, entry_side_real ASC
+        `).bind(since).all();
+
+        const setups = [];
+        for (const r of rows.results || []) {
+          const trades = intNum(r.trades);
+          const wins = intNum(r.wins);
+          const losses = intNum(r.losses);
+          const flats = intNum(r.flats);
+          const winrate = pct(wins, trades);
+          const avgPnl = num(r.avg_pnl);
+          const totalPnl = num(r.total_pnl);
+          const avgWin = num(r.avg_win);
+          const avgLoss = num(r.avg_loss);
+          const lastCloseTime = intNum(r.last_close_time);
+          const expectancy = expectancyScore(winrate, avgWin, avgLoss, avgPnl);
+          const weight = deriveWeightSoft({ trades, winrate, avgPnl, totalPnl, expectancy });
+          const confidence = confidenceTier(trades, winrate, avgPnl);
+
+          const setup = {
+            symbol: txt(r.symbol),
+            entry_side_real: txt(r.entry_side_real),
+            trades,
+            wins,
+            losses,
+            flats,
+            winrate,
+            avg_pnl: round(avgPnl, 4),
+            total_pnl: round(totalPnl, 4),
+            avg_win: round(avgWin, 4),
+            avg_loss: round(avgLoss, 4),
+            expectancy_score: expectancy,
+            suggested_weight: weight,
+            confidence_tier: confidence,
+            learning_mode: "SOFT",
+            last_close_time: lastCloseTime,
+            updated_at: Date.now()
+          };
+
+          setups.push(setup);
+
+          await env.DB.prepare(`
+            INSERT INTO mt5_adaptation_stats (
+              symbol,
+              entry_side_real,
+              trades,
+              wins,
+              losses,
+              flats,
+              winrate,
+              avg_pnl,
+              total_pnl,
+              avg_win,
+              avg_loss,
+              expectancy_score,
+              suggested_weight,
+              confidence_tier,
+              learning_mode,
+              last_close_time,
+              updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol, entry_side_real) DO UPDATE SET
+              trades = excluded.trades,
+              wins = excluded.wins,
+              losses = excluded.losses,
+              flats = excluded.flats,
+              winrate = excluded.winrate,
+              avg_pnl = excluded.avg_pnl,
+              total_pnl = excluded.total_pnl,
+              avg_win = excluded.avg_win,
+              avg_loss = excluded.avg_loss,
+              expectancy_score = excluded.expectancy_score,
+              suggested_weight = excluded.suggested_weight,
+              confidence_tier = excluded.confidence_tier,
+              learning_mode = excluded.learning_mode,
+              last_close_time = excluded.last_close_time,
+              updated_at = excluded.updated_at
+          `).bind(
+            setup.symbol,
+            setup.entry_side_real,
+            setup.trades,
+            setup.wins,
+            setup.losses,
+            setup.flats,
+            setup.winrate,
+            setup.avg_pnl,
+            setup.total_pnl,
+            setup.avg_win,
+            setup.avg_loss,
+            setup.expectancy_score,
+            setup.suggested_weight,
+            setup.confidence_tier,
+            setup.learning_mode,
+            setup.last_close_time,
+            setup.updated_at
+          ).run();
+        }
+
+        return json({
+          ok: true,
+          days,
+          count: setups.length,
+          mode: "shadow",
+          policy: POLICY,
+          summary: summarizeSetups(setups),
+          setups
+        });
+      }
+
+      if (url.pathname === "/stats") {
+        const rows = await env.DB.prepare(`
+          SELECT
+            symbol,
+            entry_side_real,
+            trades,
+            wins,
+            losses,
+            flats,
+            winrate,
+            avg_pnl,
+            total_pnl,
+            avg_win,
+            avg_loss,
+            expectancy_score,
+            suggested_weight,
+            confidence_tier,
+            learning_mode,
+            last_close_time,
+            updated_at
+          FROM mt5_adaptation_stats
+          ORDER BY symbol ASC, entry_side_real ASC
+        `).all();
+
+        const setups = (rows.results || []).map((r) => ({
+          symbol: txt(r.symbol),
+          entry_side_real: txt(r.entry_side_real),
+          trades: intNum(r.trades),
+          wins: intNum(r.wins),
+          losses: intNum(r.losses),
+          flats: intNum(r.flats),
+          winrate: num(r.winrate),
+          avg_pnl: num(r.avg_pnl),
+          total_pnl: num(r.total_pnl),
+          avg_win: num(r.avg_win),
+          avg_loss: num(r.avg_loss),
+          expectancy_score: num(r.expectancy_score),
+          suggested_weight: num(r.suggested_weight),
+          confidence_tier: txt(r.confidence_tier),
+          learning_mode: txt(r.learning_mode || "SOFT"),
+          last_close_time: intNum(r.last_close_time),
+          updated_at: intNum(r.updated_at)
+        }));
+
+        return json({
+          ok: true,
+          count: setups.length,
+          mode: "shadow",
+          policy: POLICY,
+          summary: summarizeSetups(setups),
+          setups
+        });
+      }
+
+      return json({ ok: false, error: "Not found", path: url.pathname }, 404);
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+};
+
+const POLICY = {
+  mode: "shadow",
+  hard_blocking: false,
+  min_sample_no_effect: 5,
+  min_sample_soft_effect: 15,
+  weight_bounds_early: [1.0, 1.0],
+  weight_bounds_mid: [0.95, 1.05],
+  weight_bounds_mature: [0.9, 1.1]
+};
+
+async function ensureTables(db) {
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS mt5_adaptation_stats (
+      symbol TEXT NOT NULL,
+      entry_side_real TEXT NOT NULL,
+      trades INTEGER,
+      wins INTEGER,
+      losses INTEGER,
+      flats INTEGER,
+      winrate REAL,
+      avg_pnl REAL,
+      total_pnl REAL,
+      avg_win REAL,
+      avg_loss REAL,
+      expectancy_score REAL,
+      suggested_weight REAL,
+      confidence_tier TEXT,
+      learning_mode TEXT,
+      last_close_time INTEGER,
+      updated_at INTEGER,
+      PRIMARY KEY (symbol, entry_side_real)
+    )
+  `).run();
+
+  await addColumnIfMissing(db, "mt5_adaptation_stats", "learning_mode", "TEXT");
+  await addColumnIfMissing(db, "mt5_adaptation_stats", "last_close_time", "INTEGER");
+}
+
+async function addColumnIfMissing(db, tableName, columnName, columnType) {
+  const info = await db.prepare(`PRAGMA table_info(${tableName})`).all();
+  const exists = (info.results || []).some((row) => String(row.name || "").toLowerCase() === columnName.toLowerCase());
+  if (!exists) {
+    await db.prepare(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnType}`).run();
+  }
+}
+
+function deriveWeightSoft({ trades, winrate, avgPnl, totalPnl, expectancy }) {
+  if (trades < POLICY.min_sample_no_effect) {
+    return 1.0;
+  }
+
+  let raw = 1.0;
+
+  if (winrate >= 60) raw += 0.03;
+  if (winrate >= 70) raw += 0.02;
+  if (winrate <= 40) raw -= 0.03;
+  if (winrate <= 30) raw -= 0.02;
+
+  if (avgPnl > 0) raw += 0.02;
+  if (avgPnl < 0) raw -= 0.02;
+
+  if (expectancy > 0) raw += 0.02;
+  if (expectancy < 0) raw -= 0.02;
+
+  if (totalPnl > 0 && trades >= POLICY.min_sample_soft_effect) raw += 0.01;
+  if (totalPnl < 0 && trades >= POLICY.min_sample_soft_effect) raw -= 0.01;
+
+  const bounds = trades < POLICY.min_sample_soft_effect
+    ? POLICY.weight_bounds_mid
+    : POLICY.weight_bounds_mature;
+
+  return round(clamp(raw, bounds[0], bounds[1]), 2);
+}
+
+function confidenceTier(trades, winrate, avgPnl) {
+  if (trades >= 25 && winrate >= 58 && avgPnl > 0) return "HIGH";
+  if (trades >= 10 && winrate >= 45) return "MEDIUM";
+  return "LOW";
+}
+
+function summarizeSetups(setups) {
+  const totalTrades = setups.reduce((s, x) => s + intNum(x.trades), 0);
+  const boosted = setups.filter((x) => num(x.suggested_weight) > 1).length;
+  const reduced = setups.filter((x) => num(x.suggested_weight) < 1).length;
+  const neutral = setups.filter((x) => num(x.suggested_weight) === 1).length;
+
+  const best = [...setups]
+    .sort((a, b) => num(b.expectancy_score) - num(a.expectancy_score))[0] || null;
+  const worst = [...setups]
+    .sort((a, b) => num(a.expectancy_score) - num(b.expectancy_score))[0] || null;
+
+  return {
+    total_setups: setups.length,
+    total_trades: totalTrades,
+    boosted_setups: boosted,
+    reduced_setups: reduced,
+    neutral_setups: neutral,
+    best_setup: best ? shortSetup(best) : null,
+    worst_setup: worst ? shortSetup(worst) : null
+  };
+}
+
+function shortSetup(x) {
+  return {
+    symbol: txt(x.symbol),
+    entry_side_real: txt(x.entry_side_real),
+    trades: intNum(x.trades),
+    winrate: num(x.winrate),
+    expectancy_score: num(x.expectancy_score),
+    suggested_weight: num(x.suggested_weight),
+    confidence_tier: txt(x.confidence_tier)
+  };
+}
+
+function expectancyScore(winrate, avgWin, avgLoss, avgPnl) {
+  const aw = Math.abs(num(avgWin));
+  const al = Math.abs(num(avgLoss));
+  if (aw === 0 && al === 0) return round(avgPnl, 4);
+  const wr = num(winrate) / 100;
+  const lossRate = 1 - wr;
+  return round((wr * aw) - (lossRate * al), 4);
+}
+
+function pct(a, b) {
+  const x = Number(a || 0);
+  const y = Number(b || 0);
+  if (!y) return 0;
+  return round((x / y) * 100, 2);
+}
+
+function clampInt(v, fallback, min, max) {
+  const n = parseInt(v, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function intNum(v) {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function txt(v) {
+  return String(v || "").trim().toUpperCase();
+}
+
+function clamp(n, min, max) {
+  return Math.max(min, Math.min(max, n));
+}
+
+function round(n, d = 2) {
+  const p = 10 ** d;
+  return Math.round((Number(n) + Number.EPSILON) * p) / p;
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" }
+  });
+}
