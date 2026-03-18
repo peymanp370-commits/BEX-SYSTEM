@@ -1,0 +1,1019 @@
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    try {
+      await ensureTables(env);
+
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-mt5-history-ingest-v6-outcome-linker",
+          now: Date.now(),
+          hasDB: !!env.DB,
+          hasADAPTATION: !!env.ADAPTATION,
+          token_required: !!env.INGEST_TOKEN,
+          endpoints: ["/health", "/ingest", "/history", "/stats"]
+        });
+      }
+
+      if (url.pathname === "/ingest") {
+        authorize(request, env, url);
+        const payload = await readJson(request);
+        const trades = normalizeTrades(payload);
+
+        let inserted = 0;
+        let updated = 0;
+        const details = [];
+
+        for (const raw of trades) {
+          const trade = normalizeTrade(raw);
+          if (!trade.ok) {
+            details.push({ ok: false, error: trade.error, raw });
+            continue;
+          }
+
+          const action = await upsertTrade(env, trade.row);
+          if (action === "inserted") inserted++;
+          if (action === "updated") updated++;
+
+          details.push({
+            ok: true,
+            action,
+            deal_id: trade.row.deal_id,
+            symbol: trade.row.symbol,
+            entry_side_real: trade.row.entry_side_real,
+            closing_deal_side: trade.row.closing_deal_side,
+            close_reason: trade.row.close_reason,
+            signal_id: trade.row.signal_id,
+            lifecycle_state: trade.row.lifecycle_state,
+            final_trade_result: trade.row.final_trade_result,
+            close_time: trade.row.close_time,
+            pnl_net: trade.row.pnl_net
+          });
+        }
+
+        await triggerAdaptationIfNeeded(env, ctx, details, inserted + updated);
+
+        return json({
+          ok: true,
+          inserted,
+          updated,
+          accepted: inserted + updated,
+          rejected: details.filter(x => !x.ok).length,
+          details
+        });
+      }
+
+      if (url.pathname === "/history") {
+        const symbol = normalizeText(url.searchParams.get("symbol"));
+        const entrySideReal = normalizeText(url.searchParams.get("entry_side_real"));
+        const closingDealSide = normalizeText(url.searchParams.get("closing_deal_side"));
+        const closeReason = normalizeText(url.searchParams.get("close_reason"));
+        const setup = normalizeText(url.searchParams.get("setup"));
+        const regime = normalizeText(url.searchParams.get("regime"));
+        const session = normalizeText(url.searchParams.get("session"));
+        const volatilityState = normalizeText(url.searchParams.get("volatility_state") || url.searchParams.get("volatility"));
+        const signalId = normalizeId(url.searchParams.get("signal_id"));
+        const finalTradeResult = normalizeText(url.searchParams.get("final_trade_result") || url.searchParams.get("outcome"));
+        const lifecycleState = normalizeText(url.searchParams.get("lifecycle_state"));
+        const limit = clampInt(url.searchParams.get("limit"), 100, 1, 1000);
+        const onlyClosed = isTrue(url.searchParams.get("closed"), true);
+
+        const clauses = [];
+        const binds = [];
+
+        if (symbol) {
+          clauses.push("symbol = ?");
+          binds.push(symbol);
+        }
+        if (entrySideReal) {
+          clauses.push("entry_side_real = ?");
+          binds.push(entrySideReal);
+        }
+        if (closingDealSide) {
+          clauses.push("closing_deal_side = ?");
+          binds.push(closingDealSide);
+        }
+        if (closeReason) {
+          clauses.push("close_reason = ?");
+          binds.push(closeReason);
+        }
+        if (setup) {
+          clauses.push("setup = ?");
+          binds.push(setup);
+        }
+        if (regime) {
+          clauses.push("regime = ?");
+          binds.push(regime);
+        }
+        if (session) {
+          clauses.push("session = ?");
+          binds.push(session);
+        }
+        if (volatilityState) {
+          clauses.push("volatility_state = ?");
+          binds.push(volatilityState);
+        }
+        if (signalId) {
+          clauses.push("signal_id = ?");
+          binds.push(signalId);
+        }
+        if (finalTradeResult) {
+          clauses.push("final_trade_result = ?");
+          binds.push(finalTradeResult);
+        }
+        if (lifecycleState) {
+          clauses.push("lifecycle_state = ?");
+          binds.push(lifecycleState);
+        }
+        if (onlyClosed) {
+          clauses.push("status = 'CLOSED'");
+        }
+
+        const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+        const rows = await env.DB.prepare(`
+          SELECT
+            deal_id,
+            order_id,
+            position_id,
+            account_login,
+            symbol,
+            entry_side_real,
+            closing_deal_side,
+            close_reason,
+            entry_kind,
+            volume,
+            entry_price,
+            exit_price,
+            sl,
+            tp,
+            pnl_gross,
+            commission,
+            swap,
+            fee,
+            pnl_net,
+            magic,
+            comment,
+            setup,
+            confidence,
+            regime,
+            session,
+            volatility_state,
+            signal_id,
+            lifecycle_state,
+            execution_decision,
+            final_trade_result,
+            outcome_bucket,
+            open_time,
+            close_time,
+            status,
+            source,
+            synced_at,
+            raw_json
+          FROM mt5_trade_history
+          ${where}
+          ORDER BY close_time DESC, deal_id DESC
+          LIMIT ?
+        `).bind(...binds, limit).all();
+
+        return json({
+          ok: true,
+          count: rows.results?.length || 0,
+          trades: (rows.results || []).map(mapHistoryRow)
+        });
+      }
+
+      if (url.pathname === "/stats") {
+        const days = clampInt(url.searchParams.get("days"), 30, 1, 3650);
+        const since = Date.now() - (days * 24 * 60 * 60 * 1000);
+
+        const total = await env.DB.prepare(`
+          SELECT
+            COUNT(*) AS total_trades,
+            SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END) AS losses,
+            SUM(CASE WHEN pnl_net = 0 THEN 1 ELSE 0 END) AS flats,
+            AVG(pnl_net) AS avg_pnl_net,
+            SUM(pnl_net) AS total_pnl_net,
+            MAX(close_time) AS last_close_time
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+        `).bind(since).first();
+
+        const bySymbol = await env.DB.prepare(`
+          SELECT
+            symbol,
+            COUNT(*) AS trades,
+            SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END) AS losses,
+            AVG(pnl_net) AS avg_pnl_net,
+            SUM(pnl_net) AS total_pnl_net,
+            AVG(CASE WHEN pnl_net > 0 THEN pnl_net END) AS avg_win,
+            AVG(CASE WHEN pnl_net < 0 THEN pnl_net END) AS avg_loss
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+          GROUP BY symbol
+          ORDER BY total_pnl_net DESC, trades DESC
+        `).bind(since).all();
+
+        const byEntrySide = await env.DB.prepare(`
+          SELECT
+            symbol,
+            entry_side_real,
+            COUNT(*) AS trades,
+            SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END) AS losses,
+            SUM(pnl_net) AS total_pnl_net
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+          GROUP BY symbol, entry_side_real
+          ORDER BY symbol ASC, entry_side_real ASC
+        `).bind(since).all();
+
+        const bySetup = await env.DB.prepare(`
+          SELECT
+            COALESCE(NULLIF(setup, ''), 'UNKNOWN') AS setup,
+            COUNT(*) AS trades,
+            SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END) AS losses,
+            SUM(pnl_net) AS total_pnl_net,
+            AVG(pnl_net) AS avg_pnl_net
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+          GROUP BY COALESCE(NULLIF(setup, ''), 'UNKNOWN')
+          ORDER BY total_pnl_net DESC, trades DESC
+        `).bind(since).all();
+
+        const byRegime = await env.DB.prepare(`
+          SELECT
+            COALESCE(NULLIF(regime, ''), 'UNKNOWN') AS regime,
+            COUNT(*) AS trades,
+            SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END) AS losses,
+            SUM(pnl_net) AS total_pnl_net,
+            AVG(pnl_net) AS avg_pnl_net
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+          GROUP BY COALESCE(NULLIF(regime, ''), 'UNKNOWN')
+          ORDER BY total_pnl_net DESC, trades DESC
+        `).bind(since).all();
+
+        const bySession = await env.DB.prepare(`
+          SELECT
+            COALESCE(NULLIF(session, ''), 'UNKNOWN') AS session,
+            COUNT(*) AS trades,
+            SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END) AS losses,
+            SUM(pnl_net) AS total_pnl_net,
+            AVG(pnl_net) AS avg_pnl_net
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+          GROUP BY COALESCE(NULLIF(session, ''), 'UNKNOWN')
+          ORDER BY total_pnl_net DESC, trades DESC
+        `).bind(since).all();
+
+        const byVolatility = await env.DB.prepare(`
+          SELECT
+            COALESCE(NULLIF(volatility_state, ''), 'UNKNOWN') AS volatility_state,
+            COUNT(*) AS trades,
+            SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END) AS losses,
+            SUM(pnl_net) AS total_pnl_net,
+            AVG(pnl_net) AS avg_pnl_net
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+          GROUP BY COALESCE(NULLIF(volatility_state, ''), 'UNKNOWN')
+          ORDER BY total_pnl_net DESC, trades DESC
+        `).bind(since).all();
+
+        const byConfidenceBucket = await env.DB.prepare(`
+          SELECT
+            CASE
+              WHEN confidence IS NULL THEN 'UNKNOWN'
+              WHEN confidence < 40 THEN '00-39'
+              WHEN confidence < 50 THEN '40-49'
+              WHEN confidence < 60 THEN '50-59'
+              WHEN confidence < 70 THEN '60-69'
+              WHEN confidence < 80 THEN '70-79'
+              ELSE '80+'
+            END AS confidence_bucket,
+            COUNT(*) AS trades,
+            SUM(CASE WHEN pnl_net > 0 THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN pnl_net < 0 THEN 1 ELSE 0 END) AS losses,
+            SUM(pnl_net) AS total_pnl_net,
+            AVG(pnl_net) AS avg_pnl_net
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+          GROUP BY confidence_bucket
+          ORDER BY confidence_bucket ASC
+        `).bind(since).all();
+
+
+        const byOutcome = await env.DB.prepare(`
+          SELECT
+            COALESCE(NULLIF(final_trade_result, ''), 'UNKNOWN') AS final_trade_result,
+            COUNT(*) AS trades,
+            SUM(pnl_net) AS total_pnl_net,
+            AVG(pnl_net) AS avg_pnl_net
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+          GROUP BY COALESCE(NULLIF(final_trade_result, ''), 'UNKNOWN')
+          ORDER BY trades DESC
+        `).bind(since).all();
+
+        const signalLinked = await env.DB.prepare(`
+          SELECT
+            SUM(CASE WHEN COALESCE(NULLIF(signal_id, ''), '') != '' THEN 1 ELSE 0 END) AS linked,
+            COUNT(*) AS total
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+        `).bind(since).first();
+
+        return json({
+          ok: true,
+          days,
+          stats: {
+            total_trades: Number(total?.total_trades || 0),
+            wins: Number(total?.wins || 0),
+            losses: Number(total?.losses || 0),
+            flats: Number(total?.flats || 0),
+            win_rate: pct(total?.wins, total?.total_trades),
+            avg_pnl_net: toNullableNumber(total?.avg_pnl_net),
+            total_pnl_net: toNullableNumber(total?.total_pnl_net),
+            last_close_time: Number(total?.last_close_time || 0) || null
+          },
+          by_symbol: (bySymbol.results || []).map(r => ({
+            symbol: normalizeText(r.symbol),
+            trades: Number(r.trades || 0),
+            wins: Number(r.wins || 0),
+            losses: Number(r.losses || 0),
+            win_rate: pct(r.wins, r.trades),
+            avg_pnl_net: toNullableNumber(r.avg_pnl_net),
+            total_pnl_net: toNullableNumber(r.total_pnl_net),
+            avg_win: toNullableNumber(r.avg_win),
+            avg_loss: toNullableNumber(r.avg_loss)
+          })),
+          by_entry_side: (byEntrySide.results || []).map(r => ({
+            symbol: normalizeText(r.symbol),
+            entry_side_real: normalizeText(r.entry_side_real),
+            trades: Number(r.trades || 0),
+            wins: Number(r.wins || 0),
+            losses: Number(r.losses || 0),
+            win_rate: pct(r.wins, r.trades),
+            total_pnl_net: toNullableNumber(r.total_pnl_net)
+          })),
+          by_setup: (bySetup.results || []).map(r => mapSimpleBreakdown('setup', r.setup, r)),
+          by_regime: (byRegime.results || []).map(r => mapSimpleBreakdown('regime', r.regime, r)),
+          by_session: (bySession.results || []).map(r => mapSimpleBreakdown('session', r.session, r)),
+          by_volatility: (byVolatility.results || []).map(r => mapSimpleBreakdown('volatility_state', r.volatility_state, r)),
+          by_confidence_bucket: (byConfidenceBucket.results || []).map(r => ({
+            confidence_bucket: String(r.confidence_bucket || 'UNKNOWN'),
+            trades: Number(r.trades || 0),
+            wins: Number(r.wins || 0),
+            losses: Number(r.losses || 0),
+            win_rate: pct(r.wins, r.trades),
+            avg_pnl_net: toNullableNumber(r.avg_pnl_net),
+            total_pnl_net: toNullableNumber(r.total_pnl_net)
+          }))
+        });
+      }
+
+      return json({
+        ok: true,
+        worker: "bex-mt5-history-ingest-v6-outcome-linker",
+        endpoints: ["/health", "/ingest", "/history", "/stats"]
+      });
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+};
+
+
+async function triggerAdaptationIfNeeded(env, ctx, details, acceptedCount) {
+  if (!env.ADAPTATION) return;
+  if (!acceptedCount) return;
+
+  const hasClosedTrade = (details || []).some(d =>
+    d?.ok === true &&
+    Number.isFinite(Number(d?.close_time)) &&
+    ["WIN", "LOSS", "FLAT"].includes(String(d?.final_trade_result || "").trim().toUpperCase())
+  );
+
+  if (!hasClosedTrade) return;
+
+  ctx.waitUntil(
+    env.ADAPTATION.fetch("https://internal/learn?days=90", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        source: "bex-mt5-history-ingest",
+        accepted: acceptedCount,
+        triggered_at: Date.now()
+      })
+    })
+      .then(async r => ({ status: r.status, data: await r.json().catch(() => null) }))
+      .then(x => console.log("adaptation_learn_triggered", x.status, x.data?.ok, x.data?.count ?? null))
+      .catch(err => console.log("adaptation_learn_failed", err?.message || String(err)))
+  );
+}
+
+function authorize(request, env, url) {
+  if (!env.INGEST_TOKEN) return;
+
+  const token = url.searchParams.get("token")
+    || request.headers.get("x-ingest-token")
+    || bearerToken(request.headers.get("authorization"));
+
+  if (token !== env.INGEST_TOKEN) {
+    throw new Error("Unauthorized");
+  }
+}
+
+function bearerToken(value) {
+  const raw = String(value || "").trim();
+  if (!raw.toLowerCase().startsWith("bearer ")) return "";
+  return raw.slice(7).trim();
+}
+
+async function readJson(request) {
+  const text = await request.text();
+  if (!text || !text.trim()) throw new Error("Missing JSON body");
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("Invalid JSON body");
+  }
+}
+
+function normalizeTrades(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.trades)) return payload.trades;
+  return [payload];
+}
+
+function normalizeTrade(raw) {
+  const rawComment = preserveText(raw.comment);
+  const metaFromComment = parseBexComment(rawComment);
+
+  const row = {
+    deal_id: normalizeId(raw.deal_id ?? raw.dealId ?? raw.ticket ?? raw.deal_ticket),
+    order_id: normalizeId(raw.order_id ?? raw.orderId ?? raw.order_ticket),
+    position_id: normalizeId(raw.position_id ?? raw.positionId ?? raw.position_ticket),
+    account_login: normalizeText(raw.account_login ?? raw.accountLogin ?? raw.login),
+    symbol: normalizeText(raw.symbol),
+    entry_side_real: normalizeText(raw.entry_side_real ?? raw.entrySideReal ?? raw.position_side ?? raw.positionSide ?? raw.side_entry),
+    closing_deal_side: normalizeText(raw.closing_deal_side ?? raw.closingDealSide ?? raw.side ?? raw.direction ?? raw.type),
+    close_reason: normalizeText(raw.close_reason ?? raw.closeReason ?? raw.reason_close ?? raw.reasonClose ?? raw.reason),
+    entry_kind: normalizeText(raw.entry_kind ?? raw.entryKind ?? raw.entry ?? raw.deal_entry),
+    volume: toNullableNumber(raw.volume ?? raw.lot ?? raw.lots),
+    entry_price: toNullableNumber(raw.entry_price ?? raw.entryPrice ?? raw.open_price ?? raw.openPrice),
+    exit_price: toNullableNumber(raw.exit_price ?? raw.exitPrice ?? raw.close_price ?? raw.closePrice ?? raw.price),
+    sl: toNullableNumber(raw.sl),
+    tp: toNullableNumber(raw.tp),
+    pnl_gross: toNullableNumber(raw.pnl_gross ?? raw.pnlGross ?? raw.profit),
+    commission: toNullableNumber(raw.commission),
+    swap: toNullableNumber(raw.swap),
+    fee: toNullableNumber(raw.fee),
+    magic: normalizeId(raw.magic),
+    comment: rawComment,
+    setup: normalizeText(raw.setup ?? raw.signal_setup ?? raw.strategy_setup ?? metaFromComment.setup),
+    confidence: toNullableNumber(raw.confidence ?? raw.signal_confidence ?? metaFromComment.confidence),
+    regime: normalizeText(raw.regime ?? raw.market_regime ?? metaFromComment.regime),
+    session: normalizeText(raw.session ?? raw.market_session ?? metaFromComment.session),
+    volatility_state: normalizeText(raw.volatility_state ?? raw.volatility ?? raw.volatilityState ?? metaFromComment.volatility_state),
+    signal_id: normalizeId(raw.signal_id ?? raw.signalId ?? metaFromComment.signal_id),
+    lifecycle_state: normalizeText(raw.lifecycle_state ?? raw.lifecycleState) || "EVALUATED",
+    execution_decision: normalizeText(raw.execution_decision ?? raw.executionDecision) || "FILLED_CLOSED",
+    final_trade_result: normalizeText(raw.final_trade_result ?? raw.finalTradeResult ?? raw.outcome),
+    outcome_bucket: normalizeText(raw.outcome_bucket ?? raw.outcomeBucket),
+    open_time: normalizeTime(raw.open_time ?? raw.openTime ?? raw.time_open),
+    close_time: normalizeTime(raw.close_time ?? raw.closeTime ?? raw.time_close ?? raw.time),
+    status: normalizeText(raw.status) || "CLOSED",
+    source: normalizeText(raw.source) || "MT5-HISTORY-SYNC",
+    raw_json: JSON.stringify(raw || {}),
+    synced_at: Date.now()
+  };
+
+  if (!row.deal_id) return { ok: false, error: "Missing deal_id" };
+  if (!row.symbol) return { ok: false, error: "Missing symbol" };
+  if (!row.closing_deal_side) return { ok: false, error: "Missing closing_deal_side" };
+  if (!row.entry_side_real) row.entry_side_real = inferEntrySide(row.closing_deal_side, row.entry_kind);
+  if (!row.close_reason) row.close_reason = "UNKNOWN";
+  if (!Number.isFinite(row.close_time)) return { ok: false, error: "Missing close_time" };
+
+  const commission = Number.isFinite(row.commission) ? row.commission : 0;
+  const swap = Number.isFinite(row.swap) ? row.swap : 0;
+  const fee = Number.isFinite(row.fee) ? row.fee : 0;
+  const gross = Number.isFinite(row.pnl_gross) ? row.pnl_gross : 0;
+  const explicitNet = toNullableNumber(raw.pnl_net ?? raw.pnlNet ?? raw.profit_net ?? raw.net_profit);
+  row.pnl_net = explicitNet != null ? round(explicitNet, 2) : round(gross + commission + swap + fee, 2);
+
+  return { ok: true, row };
+}
+
+function parseBexComment(comment) {
+  const raw = preserveText(comment);
+  if (!raw) return {};
+
+  const parts = raw.split("|").map(x => String(x || "").trim());
+  if (parts.length < 2) return {};
+  if (String(parts[0] || "").toUpperCase() !== "BEX") return {};
+
+  return {
+    setup: parts[1] || null,
+    confidence: toNullableNumber(parts[2]),
+    regime: parts[3] || null,
+    session: parts[4] || null,
+    volatility_state: parts[5] || null,
+    signal_id: parts[6] || null
+  };
+}
+
+function inferEntrySide(closingDealSide, entryKind) {
+  const side = normalizeText(closingDealSide);
+  const kind = normalizeText(entryKind);
+  if (kind === "CLOSED" || kind === "OUT" || kind === "OUT_BY") {
+    if (side === "BUY") return "SELL";
+    if (side === "SELL") return "BUY";
+  }
+  return side;
+}
+
+async function upsertTrade(env, row) {
+  const exists = await env.DB.prepare(`
+    SELECT id
+    FROM mt5_trade_history
+    WHERE deal_id = ?
+    LIMIT 1
+  `).bind(row.deal_id).first();
+
+  if (exists?.id) {
+    await env.DB.prepare(`
+      UPDATE mt5_trade_history
+      SET order_id = ?,
+          position_id = ?,
+          account_login = ?,
+          symbol = ?,
+          side = COALESCE(?, side),
+          entry_side_real = ?,
+          closing_deal_side = ?,
+          close_reason = ?,
+          entry_kind = ?,
+          volume = ?,
+          entry_price = ?,
+          exit_price = ?,
+          sl = ?,
+          tp = ?,
+          pnl_gross = ?,
+          commission = ?,
+          swap = ?,
+          fee = ?,
+          pnl_net = ?,
+          magic = ?,
+          comment = ?,
+          setup = ?,
+          confidence = ?,
+          regime = ?,
+          session = ?,
+          volatility_state = ?,
+          signal_id = ?,
+          lifecycle_state = ?,
+          execution_decision = ?,
+          final_trade_result = ?,
+          outcome_bucket = ?,
+          open_time = ?,
+          close_time = ?,
+          status = ?,
+          source = ?,
+          raw_json = ?,
+          synced_at = ?
+      WHERE id = ?
+    `).bind(
+      row.order_id,
+      row.position_id,
+      row.account_login,
+      row.symbol,
+      row.closing_deal_side || row.entry_side_real || null,
+      row.entry_side_real,
+      row.closing_deal_side,
+      row.close_reason,
+      row.entry_kind,
+      row.volume,
+      row.entry_price,
+      row.exit_price,
+      row.sl,
+      row.tp,
+      row.pnl_gross,
+      row.commission,
+      row.swap,
+      row.fee,
+      row.pnl_net,
+      row.magic,
+      row.comment,
+      row.setup,
+      row.confidence,
+      row.regime,
+      row.session,
+      row.volatility_state,
+      row.signal_id,
+      row.lifecycle_state,
+      row.execution_decision,
+      row.final_trade_result,
+      row.outcome_bucket,
+      row.open_time,
+      row.close_time,
+      row.status,
+      row.source,
+      row.raw_json,
+      row.synced_at,
+      exists.id
+    ).run();
+    return "updated";
+  }
+
+  await env.DB.prepare(`
+    INSERT INTO mt5_trade_history (
+      deal_id,
+      order_id,
+      position_id,
+      account_login,
+      symbol,
+      side,
+      entry_side_real,
+      closing_deal_side,
+      close_reason,
+      entry_kind,
+      volume,
+      entry_price,
+      exit_price,
+      sl,
+      tp,
+      pnl_gross,
+      commission,
+      swap,
+      fee,
+      pnl_net,
+      magic,
+      comment,
+      setup,
+      confidence,
+      regime,
+      session,
+      volatility_state,
+      signal_id,
+      lifecycle_state,
+      execution_decision,
+      final_trade_result,
+      outcome_bucket,
+      open_time,
+      close_time,
+      status,
+      source,
+      raw_json,
+      synced_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    row.deal_id,
+    row.order_id,
+    row.position_id,
+    row.account_login,
+    row.symbol,
+    row.closing_deal_side || row.entry_side_real || null,
+    row.entry_side_real,
+    row.closing_deal_side,
+    row.close_reason,
+    row.entry_kind,
+    row.volume,
+    row.entry_price,
+    row.exit_price,
+    row.sl,
+    row.tp,
+    row.pnl_gross,
+    row.commission,
+    row.swap,
+    row.fee,
+    row.pnl_net,
+    row.magic,
+    row.comment,
+    row.setup,
+    row.confidence,
+    row.regime,
+    row.session,
+    row.volatility_state,
+    row.signal_id,
+    row.lifecycle_state,
+    row.execution_decision,
+    row.final_trade_result,
+    row.outcome_bucket,
+    row.open_time,
+    row.close_time,
+    row.status,
+    row.source,
+    row.raw_json,
+    row.synced_at
+  ).run();
+
+  return "inserted";
+}
+
+async function ensureTables(env) {
+  if (!env.DB) throw new Error("Missing DB binding");
+
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS mt5_trade_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      deal_id TEXT NOT NULL UNIQUE,
+      order_id TEXT,
+      position_id TEXT,
+      account_login TEXT,
+      symbol TEXT NOT NULL,
+      entry_side_real TEXT,
+      closing_deal_side TEXT,
+      close_reason TEXT,
+      entry_kind TEXT,
+      volume REAL,
+      entry_price REAL,
+      exit_price REAL,
+      sl REAL,
+      tp REAL,
+      pnl_gross REAL,
+      commission REAL,
+      swap REAL,
+      fee REAL,
+      pnl_net REAL,
+      magic TEXT,
+      comment TEXT,
+      setup TEXT,
+      confidence REAL,
+      regime TEXT,
+      session TEXT,
+      volatility_state TEXT,
+      signal_id TEXT,
+      lifecycle_state TEXT,
+      execution_decision TEXT,
+      final_trade_result TEXT,
+      outcome_bucket TEXT,
+      open_time INTEGER,
+      close_time INTEGER,
+      status TEXT DEFAULT 'CLOSED',
+      source TEXT,
+      raw_json TEXT,
+      synced_at INTEGER
+    )
+  `).run();
+
+  await addColumnIfMissing(env, "mt5_trade_history", "side", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "entry_side_real", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "closing_deal_side", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "close_reason", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "setup", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "confidence", "REAL");
+  await addColumnIfMissing(env, "mt5_trade_history", "regime", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "session", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "volatility_state", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "signal_id", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "lifecycle_state", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "execution_decision", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "final_trade_result", "TEXT");
+  await addColumnIfMissing(env, "mt5_trade_history", "outcome_bucket", "TEXT");
+
+  await env.DB.prepare(`
+    UPDATE mt5_trade_history
+    SET entry_side_real = CASE
+      WHEN COALESCE(NULLIF(entry_side_real, ''), '') != '' THEN entry_side_real
+      WHEN UPPER(COALESCE(entry_kind, '')) IN ('CLOSED','OUT','OUT_BY') AND UPPER(COALESCE(closing_deal_side, '')) = 'BUY' THEN 'SELL'
+      WHEN UPPER(COALESCE(entry_kind, '')) IN ('CLOSED','OUT','OUT_BY') AND UPPER(COALESCE(closing_deal_side, '')) = 'SELL' THEN 'BUY'
+      ELSE COALESCE(closing_deal_side, '')
+    END
+    WHERE entry_side_real IS NULL OR entry_side_real = ''
+  `).run().catch(() => {});
+
+  await env.DB.prepare(`
+    UPDATE mt5_trade_history
+    SET side = COALESCE(NULLIF(side, ''), NULLIF(closing_deal_side, ''), NULLIF(entry_side_real, ''))
+    WHERE side IS NULL OR side = ''
+  `).run().catch(() => {});
+
+  await env.DB.prepare(`
+    UPDATE mt5_trade_history
+    SET close_reason = COALESCE(NULLIF(close_reason, ''), 'UNKNOWN')
+    WHERE close_reason IS NULL OR close_reason = ''
+  `).run().catch(() => {});
+
+  await env.DB.prepare(`
+    UPDATE mt5_trade_history
+    SET final_trade_result = CASE
+      WHEN COALESCE(final_trade_result, '') != '' THEN final_trade_result
+      WHEN pnl_net > 0 THEN 'WIN'
+      WHEN pnl_net < 0 THEN 'LOSS'
+      ELSE 'FLAT'
+    END
+    WHERE final_trade_result IS NULL OR final_trade_result = ''
+  `).run().catch(() => {});
+
+  await env.DB.prepare(`
+    UPDATE mt5_trade_history
+    SET outcome_bucket = CASE
+      WHEN COALESCE(outcome_bucket, '') != '' THEN outcome_bucket
+      WHEN pnl_net > 0 THEN 'POSITIVE'
+      WHEN pnl_net < 0 THEN 'NEGATIVE'
+      ELSE 'NEUTRAL'
+    END
+    WHERE outcome_bucket IS NULL OR outcome_bucket = ''
+  `).run().catch(() => {});
+
+  await env.DB.prepare(`
+    UPDATE mt5_trade_history
+    SET lifecycle_state = COALESCE(NULLIF(lifecycle_state, ''), 'EVALUATED'),
+        execution_decision = COALESCE(NULLIF(execution_decision, ''), 'FILLED_CLOSED')
+    WHERE lifecycle_state IS NULL OR lifecycle_state = '' OR execution_decision IS NULL OR execution_decision = ''
+  `).run().catch(() => {});
+
+  await backfillMetadataFromComment(env).catch(() => {});
+
+  await env.DB.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_mt5_trade_history_deal_id ON mt5_trade_history(deal_id)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_symbol_close_time ON mt5_trade_history(symbol, close_time DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_position_id ON mt5_trade_history(position_id)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_status_close_time ON mt5_trade_history(status, close_time DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_symbol_entry_side ON mt5_trade_history(symbol, entry_side_real, close_time DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_close_reason ON mt5_trade_history(close_reason, close_time DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_setup_close_time ON mt5_trade_history(setup, close_time DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_regime_close_time ON mt5_trade_history(regime, close_time DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_session_close_time ON mt5_trade_history(session, close_time DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_signal_id ON mt5_trade_history(signal_id)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_trade_history_outcome ON mt5_trade_history(final_trade_result, close_time DESC)`).run();
+}
+
+async function backfillMetadataFromComment(env) {
+  const rows = await env.DB.prepare(`
+    SELECT id, comment
+    FROM mt5_trade_history
+    WHERE COALESCE(comment, '') LIKE 'BEX|%'
+      AND (
+        setup IS NULL OR setup = '' OR
+        confidence IS NULL OR
+        regime IS NULL OR regime = '' OR
+        session IS NULL OR session = '' OR
+        volatility_state IS NULL OR volatility_state = '' OR
+        signal_id IS NULL OR signal_id = ''
+      )
+    LIMIT 5000
+  `).all();
+
+  for (const row of rows.results || []) {
+    const meta = parseBexComment(row.comment);
+    if (!Object.keys(meta).length) continue;
+    await env.DB.prepare(`
+      UPDATE mt5_trade_history
+      SET setup = COALESCE(NULLIF(setup, ''), ?),
+          confidence = COALESCE(confidence, ?),
+          regime = COALESCE(NULLIF(regime, ''), ?),
+          session = COALESCE(NULLIF(session, ''), ?),
+          volatility_state = COALESCE(NULLIF(volatility_state, ''), ?),
+          signal_id = COALESCE(NULLIF(signal_id, ''), ?)
+      WHERE id = ?
+    `).bind(
+      normalizeText(meta.setup),
+      toNullableNumber(meta.confidence),
+      normalizeText(meta.regime),
+      normalizeText(meta.session),
+      normalizeText(meta.volatility_state),
+      normalizeId(meta.signal_id),
+      row.id
+    ).run();
+  }
+}
+
+async function addColumnIfMissing(env, tableName, columnName, columnType) {
+  const info = await env.DB.prepare(`PRAGMA table_info(${tableName})`).all();
+  const cols = info.results || [];
+  if (cols.some(c => String(c.name || "").toLowerCase() === columnName.toLowerCase())) return;
+  await env.DB.prepare(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnType}`).run();
+}
+
+function mapHistoryRow(row) {
+  return {
+    deal_id: String(row?.deal_id || ""),
+    order_id: String(row?.order_id || ""),
+    position_id: String(row?.position_id || ""),
+    account_login: normalizeText(row?.account_login),
+    symbol: normalizeText(row?.symbol),
+    entry_side_real: normalizeText(row?.entry_side_real),
+    closing_deal_side: normalizeText(row?.closing_deal_side),
+    close_reason: normalizeText(row?.close_reason),
+    entry_kind: normalizeText(row?.entry_kind),
+    volume: toNullableNumber(row?.volume),
+    entry_price: toNullableNumber(row?.entry_price),
+    exit_price: toNullableNumber(row?.exit_price),
+    sl: toNullableNumber(row?.sl),
+    tp: toNullableNumber(row?.tp),
+    pnl_gross: toNullableNumber(row?.pnl_gross),
+    commission: toNullableNumber(row?.commission),
+    swap: toNullableNumber(row?.swap),
+    fee: toNullableNumber(row?.fee),
+    pnl_net: toNullableNumber(row?.pnl_net),
+    magic: String(row?.magic || ""),
+    comment: preserveText(row?.comment),
+    setup: normalizeText(row?.setup),
+    confidence: toNullableNumber(row?.confidence),
+    regime: normalizeText(row?.regime),
+    session: normalizeText(row?.session),
+    volatility_state: normalizeText(row?.volatility_state),
+    signal_id: String(row?.signal_id || ""),
+    lifecycle_state: normalizeText(row?.lifecycle_state),
+    execution_decision: normalizeText(row?.execution_decision),
+    final_trade_result: normalizeText(row?.final_trade_result),
+    outcome_bucket: normalizeText(row?.outcome_bucket),
+    open_time: Number(row?.open_time || 0) || null,
+    close_time: Number(row?.close_time || 0) || null,
+    status: normalizeText(row?.status),
+    source: normalizeText(row?.source),
+    synced_at: Number(row?.synced_at || 0) || null
+  };
+}
+
+function mapSimpleBreakdown(label, key, row) {
+  return {
+    [label]: normalizeText(key) || 'UNKNOWN',
+    trades: Number(row?.trades || 0),
+    wins: Number(row?.wins || 0),
+    losses: Number(row?.losses || 0),
+    win_rate: pct(row?.wins, row?.trades),
+    avg_pnl_net: toNullableNumber(row?.avg_pnl_net),
+    total_pnl_net: toNullableNumber(row?.total_pnl_net)
+  };
+}
+
+function clampInt(v, fallback, min, max) {
+  const n = parseInt(v, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function normalizeId(v) {
+  const s = String(v ?? "").trim();
+  return s || null;
+}
+
+function preserveText(v) {
+  const s = String(v ?? "").trim();
+  return s || "";
+}
+
+function normalizeText(v) {
+  const s = String(v ?? "").trim();
+  return s ? s.toUpperCase() : "";
+}
+
+function normalizeTime(v) {
+  if (v == null || v === "") return null;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return null;
+  if (n > 1000000000000) return Math.round(n);
+  if (n > 1000000000) return Math.round(n * 1000);
+  return null;
+}
+
+function isTrue(v, fallback = false) {
+  if (v == null) return fallback;
+  const s = String(v).trim().toLowerCase();
+  return s === "1" || s === "true" || s === "yes" || s === "on";
+}
+
+function pct(a, b) {
+  const x = Number(a || 0);
+  const y = Number(b || 0);
+  if (!y) return 0;
+  return round((x / y) * 100, 2);
+}
+
+function round(n, d = 2) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return null;
+  const p = 10 ** d;
+  return Math.round(x * p) / p;
+}
+
+function toNullableNumber(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" }
+  });
+}

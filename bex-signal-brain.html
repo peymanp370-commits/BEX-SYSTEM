@@ -1,0 +1,418 @@
+/**
+ * BEX Signal Brain Lite
+ * observe-first / non-destructive
+ * service-binding first, URL fallback second
+ */
+
+const DEFAULT_MACRO_BASE = "https://bex-macro-brain.peymanp370.workers.dev";
+const DEFAULT_LIQUIDITY_BASE = "https://bex-liquidity-map.peymanp370.workers.dev";
+const DEFAULT_SESSION_BASE = "https://bex-session-engine.peymanp370.workers.dev";
+const DEFAULT_VOL_BASE = "https://bex-volatility-engine.peymanp370.workers.dev";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Max-Age": "86400",
+};
+
+function json(obj, status = 200) {
+  return new Response(JSON.stringify(obj, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...corsHeaders,
+    },
+  });
+}
+
+function clamp(n, lo, hi) {
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function safeJsonParse(s) {
+  try {
+    return { ok: true, value: JSON.parse(s) };
+  } catch (e) {
+    return { ok: false, error: e };
+  }
+}
+
+function str(v, fallback = "") {
+  return typeof v === "string" ? v : fallback;
+}
+
+function num(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function macroBase(env) {
+  return (env.MACRO_BRAIN_URL || "").trim() || DEFAULT_MACRO_BASE;
+}
+
+function liquidityBase(env) {
+  return (env.LIQUIDITY_MAP_URL || "").trim() || DEFAULT_LIQUIDITY_BASE;
+}
+
+function sessionBase(env) {
+  return (env.SESSION_ENGINE_URL || "").trim() || DEFAULT_SESSION_BASE;
+}
+
+function volBase(env) {
+  return (env.VOLATILITY_ENGINE_URL || "").trim() || DEFAULT_VOL_BASE;
+}
+
+async function callWorker(env, bindingName, fallbackBase, path) {
+  let r;
+
+  const svc = env[bindingName];
+  if (svc && typeof svc.fetch === "function") {
+    r = await svc.fetch(
+      new Request(`https://internal${path}`, {
+        headers: { accept: "application/json" }
+      })
+    );
+  } else {
+    r = await fetch(`${fallbackBase}${path}`, {
+      headers: { accept: "application/json" }
+    });
+  }
+
+  const body = await r.text();
+  if (!r.ok) {
+    throw new Error(`Upstream ${r.status}: ${body.slice(0, 200)}`);
+  }
+
+  const parsed = safeJsonParse(body);
+  if (!parsed.ok) {
+    throw new Error(`Bad JSON: ${body.slice(0, 200)}`);
+  }
+
+  return parsed.value;
+}
+
+async function fetchMacro(env, symbol) {
+  try {
+    return await callWorker(
+      env,
+      "MACRO",
+      macroBase(env),
+      `/run?symbol=${encodeURIComponent(symbol)}`
+    );
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+async function fetchLiquidity(env, symbol) {
+  try {
+    return await callWorker(
+      env,
+      "LIQUIDITY",
+      liquidityBase(env),
+      `/run?symbol=${encodeURIComponent(symbol)}`
+    );
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+async function fetchSession(env, symbol) {
+  try {
+    return await callWorker(
+      env,
+      "SESSION",
+      sessionBase(env),
+      `/run?symbol=${encodeURIComponent(symbol)}`
+    );
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+async function fetchVolatility(env, symbol) {
+  try {
+    return await callWorker(
+      env,
+      "VOLATILITY",
+      volBase(env),
+      `/run?symbol=${encodeURIComponent(symbol)}`
+    );
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+function evaluateMacro(input, macro) {
+  const conflicts = [];
+  const notes = [];
+  let bias = 0;
+
+  if (!macro?.ok) {
+    notes.push("macro_unavailable");
+    return { bias, conflicts, notes };
+  }
+
+  const macroBias = str(macro.bias || macro.macro_bias || "NEUTRAL").toUpperCase();
+  const side = str(input.side).toUpperCase();
+
+  if (macroBias === "NEUTRAL") {
+    notes.push("macro_neutral");
+    return { bias, conflicts, notes };
+  }
+
+  const bullishLabels = ["BULLISH", "BULLISH_GOLD", "BULLISH_SILVER"];
+  const bearishLabels = ["BEARISH", "BEARISH_GOLD", "BEARISH_SILVER"];
+
+  const aligned =
+    (side === "BUY" && bullishLabels.includes(macroBias)) ||
+    (side === "SELL" && bearishLabels.includes(macroBias));
+
+  if (aligned) {
+    bias += 2;
+    notes.push("macro_supportive");
+  } else {
+    bias -= 4;
+    conflicts.push("macro_mild_conflict");
+    notes.push("macro_against_setup");
+  }
+
+  return { bias, conflicts, notes };
+}
+
+function evaluateLiquidity(input, liq) {
+  const conflicts = [];
+  const notes = [];
+  let bias = 0;
+
+  if (!liq?.ok) {
+    notes.push("liquidity_unavailable");
+    return { bias, conflicts, notes };
+  }
+
+  const risk = str(liq.risk || liq.liquidity_risk || "NORMAL").toUpperCase();
+
+  if (risk === "NORMAL" || risk === "LOW") {
+    notes.push("liquidity_normal");
+  } else if (risk === "ELEVATED") {
+    bias -= 2;
+    conflicts.push("liquidity_mild_conflict");
+    notes.push("liquidity_elevated");
+  } else if (risk === "HIGH" || risk === "EXTREME") {
+    bias -= 6;
+    conflicts.push("liquidity_hard_conflict");
+    notes.push("liquidity_high_risk");
+  }
+
+  return { bias, conflicts, notes };
+}
+
+function evaluateSession(input, session) {
+  const conflicts = [];
+  const notes = [];
+  let bias = 0;
+
+  if (!session?.ok) {
+    notes.push("session_unavailable");
+    return { bias, conflicts, notes };
+  }
+
+  const quality = str(session.quality || session.session_quality || "NORMAL").toUpperCase();
+
+  if (quality === "GOOD" || quality === "FAVORABLE") {
+    bias += 1;
+    notes.push("session_supportive");
+  } else if (quality === "POOR") {
+    bias -= 2;
+    conflicts.push("session_mild_conflict");
+    notes.push("session_not_ideal");
+  } else {
+    notes.push("session_neutral");
+  }
+
+  return { bias, conflicts, notes };
+}
+
+function evaluateVolatility(input, vol) {
+  const conflicts = [];
+  const notes = [];
+  let bias = 0;
+
+  if (!vol?.ok) {
+    notes.push("volatility_unavailable");
+    return { bias, conflicts, notes };
+  }
+
+  const state = str(vol.state || vol.volatility_state || "NORMAL").toUpperCase();
+
+  if (state === "NORMAL") {
+    notes.push("volatility_normal");
+  } else if (state === "LOW") {
+    bias -= 3;
+    conflicts.push("volatility_low");
+    notes.push("volatility_too_compressed");
+  } else if (state === "HIGH" || state === "EXTREME") {
+    bias -= 2;
+    conflicts.push("volatility_elevated");
+    notes.push("volatility_fast_conditions");
+  }
+
+  return { bias, conflicts, notes };
+}
+
+function evaluateInternalContext(input) {
+  const conflicts = [];
+  const notes = [];
+  let bias = 0;
+
+  const mtfStatus = str(input.mtf?.mtf_status || "").toUpperCase();
+  const regime = str(input.router?.regime || "").toUpperCase();
+  const selectedSetup = str(input.selected_setup || input.setup || "").toUpperCase();
+
+  if (mtfStatus === "CONFIRMED") {
+    bias += 2;
+    notes.push("mtf_confirmed");
+  } else if (mtfStatus === "LEANING") {
+    bias -= 1;
+    notes.push("mtf_only_leaning");
+  } else if (mtfStatus === "REJECTED") {
+    bias -= 6;
+    conflicts.push("mtf_rejected");
+    notes.push("mtf_against_setup");
+  }
+
+  if (regime === "RANGE" && selectedSetup === "BREAKOUT_CONTINUATION") {
+    bias -= 2;
+    conflicts.push("range_vs_breakout_tension");
+    notes.push("range_context_not_ideal_for_breakout");
+  }
+
+  return { bias, conflicts, notes };
+}
+
+function buildBrainDecision(parts) {
+  const totalBias = parts.reduce((s, p) => s + (p.bias || 0), 0);
+  const conflicts = parts.flatMap(p => p.conflicts || []);
+  const notes = parts.flatMap(p => p.notes || []);
+
+  const hasHardConflict =
+    conflicts.includes("liquidity_hard_conflict") ||
+    conflicts.includes("mtf_rejected");
+
+  let brainAction = "PASS";
+  if (hasHardConflict) brainAction = "FLAG_HARD_CONFLICT";
+
+  return {
+    brain_action: brainAction,
+    brain_bias: clamp(totalBias, -15, 8),
+    brain_conflicts: conflicts,
+    brain_notes: notes,
+    destructive_mode: false,
+    final_reject_enabled: false,
+    observe_only: true,
+  };
+}
+
+async function evaluateBrainLite(env, input) {
+  const symbol = str(input.symbol).toUpperCase();
+
+  const [macro, liquidity, session, volatility] = await Promise.all([
+    fetchMacro(env, symbol),
+    fetchLiquidity(env, symbol),
+    fetchSession(env, symbol),
+    fetchVolatility(env, symbol),
+  ]);
+
+  const parts = [
+    evaluateInternalContext(input),
+    evaluateMacro(input, macro),
+    evaluateLiquidity(input, liquidity),
+    evaluateSession(input, session),
+    evaluateVolatility(input, volatility),
+  ];
+
+  return {
+    ok: true,
+    symbol,
+    selected_setup: input.selected_setup || input.setup || null,
+    side: input.side || null,
+    score_in: num(input.final_score ?? input.routed_score ?? input.base_score, 0),
+    ...buildBrainDecision(parts),
+    sources: {
+      macro,
+      liquidity,
+      session,
+      volatility,
+    },
+  };
+}
+
+function parseInput(url) {
+  return {
+    symbol: url.searchParams.get("symbol") || "",
+    setup: url.searchParams.get("setup") || "",
+    selected_setup: url.searchParams.get("selected_setup") || url.searchParams.get("setup") || "",
+    side: url.searchParams.get("side") || "",
+    base_score: num(url.searchParams.get("base_score"), 0),
+    routed_score: num(url.searchParams.get("routed_score"), 0),
+    final_score: num(url.searchParams.get("final_score"), 0),
+    router: {
+      regime: url.searchParams.get("regime") || "",
+    },
+    mtf: {
+      mtf_status: url.searchParams.get("mtf_status") || "",
+    },
+  };
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeaders });
+    }
+
+    const url = new URL(request.url);
+
+    if (url.pathname === "/") {
+      return json({
+        ok: true,
+        worker: "bex-signal-brain-lite",
+        mode: "observe-only",
+        endpoints: ["/health", "/run", "/observe"]
+      });
+    }
+
+    if (url.pathname === "/health") {
+      return json({
+        ok: true,
+        worker: "bex-signal-brain-lite",
+        mode: "observe-only",
+        destructive_mode: false,
+        final_reject_enabled: false,
+        has_MACRO_binding: !!env.MACRO,
+        has_LIQUIDITY_binding: !!env.LIQUIDITY,
+        has_SESSION_binding: !!env.SESSION,
+        has_VOLATILITY_binding: !!env.VOLATILITY,
+      });
+    }
+
+    if (url.pathname === "/run" || url.pathname === "/observe") {
+      try {
+        const input = parseInput(url);
+
+        if (!input.symbol || !input.selected_setup || !input.side) {
+          return json({ ok: false, error: "symbol, setup, side required" }, 400);
+        }
+
+        const result = await evaluateBrainLite(env, input);
+        return json(result);
+      } catch (e) {
+        return json({ ok: false, error: String(e?.stack || e) }, 500);
+      }
+    }
+
+    return json({ ok: false, error: "Not found", path: url.pathname }, 404);
+  },
+};

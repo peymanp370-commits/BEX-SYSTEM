@@ -1,0 +1,1177 @@
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    try {
+      if (!env.DB) throw new Error("Missing DB binding");
+      await ensureTables(env.DB);
+
+      if (request.method === "OPTIONS") {
+        return new Response(null, { headers: corsHeaders() });
+      }
+
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-report-engine-v6-learning-loop",
+          now: Date.now(),
+          hasDB: !!env.DB,
+          timezone_default: DEFAULT_TZ,
+          endpoints: [
+            "/health",
+            "/report?period=daily|weekly|monthly",
+            "/daily",
+            "/weekly",
+            "/monthly",
+            "/compare?period=daily|weekly|monthly",
+            "/summary?days=30",
+            "/insights?days=30",
+            "/learning?days=30"
+          ]
+        });
+      }
+
+      if (["/report", "/daily", "/weekly", "/monthly"].includes(url.pathname)) {
+        const period = resolvePeriod(url.pathname, url.searchParams.get("period"));
+        const filters = parseFilters(url);
+        const report = await buildPeriodReport(env.DB, period, filters);
+        return json(report);
+      }
+
+      if (url.pathname === "/compare") {
+        const period = resolvePeriod(url.pathname, url.searchParams.get("period"));
+        const filters = parseFilters(url);
+        const compare = await buildComparison(env.DB, period, filters);
+        return json(compare);
+      }
+
+      if (url.pathname === "/summary") {
+        const days = clampInt(url.searchParams.get("days"), 30, 1, 3650);
+        const filters = parseFilters(url);
+        const summary = await buildRollingSummary(env.DB, days, filters);
+        return json(summary);
+      }
+
+
+      if (["/insights", "/learning"].includes(url.pathname)) {
+        const days = clampInt(url.searchParams.get("days"), 30, 1, 3650);
+        const filters = parseFilters(url);
+        const summary = await buildRollingSummary(env.DB, days, filters);
+        return json({
+          ok: true,
+          mode: url.pathname === "/learning" ? "learning" : "insights",
+          generated_at: Date.now(),
+          filters,
+          window_days: days,
+          learning_loop: summary.intelligence || {},
+          breakdowns: summary.breakdowns || {},
+          signal_linkage: summary.signal_linkage || {},
+          outcome_breakdown: summary.outcome_breakdown || {},
+          execution_breakdown: summary.execution_breakdown || {},
+          lifecycle_breakdown: summary.lifecycle_breakdown || {}
+        });
+      }
+
+      return json({ ok: false, error: "Not found", path: url.pathname }, 404);
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+};
+
+const DEFAULT_TZ = "America/Toronto";
+const PERIODS = new Set(["daily", "weekly", "monthly"]);
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Max-Age": "86400"
+  };
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...corsHeaders()
+    }
+  });
+}
+
+async function ensureTables(db) {
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS mt5_trade_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      deal_id TEXT NOT NULL UNIQUE,
+      order_id TEXT,
+      position_id TEXT,
+      account_login TEXT,
+      symbol TEXT NOT NULL,
+      entry_side_real TEXT,
+      closing_deal_side TEXT,
+      close_reason TEXT,
+      entry_kind TEXT,
+      volume REAL,
+      entry_price REAL,
+      exit_price REAL,
+      sl REAL,
+      tp REAL,
+      pnl_gross REAL,
+      commission REAL,
+      swap REAL,
+      fee REAL,
+      pnl_net REAL,
+      magic TEXT,
+      comment TEXT,
+      open_time INTEGER,
+      close_time INTEGER,
+      status TEXT DEFAULT 'CLOSED',
+      source TEXT,
+      raw_json TEXT,
+      synced_at INTEGER,
+      setup TEXT,
+      confidence REAL,
+      regime TEXT,
+      session TEXT,
+      volatility_state TEXT,
+      signal_id TEXT
+    )
+  `).run();
+
+  await tryAddColumn(db, "mt5_trade_history", "setup TEXT");
+  await tryAddColumn(db, "mt5_trade_history", "confidence REAL");
+  await tryAddColumn(db, "mt5_trade_history", "regime TEXT");
+  await tryAddColumn(db, "mt5_trade_history", "session TEXT");
+  await tryAddColumn(db, "mt5_trade_history", "volatility_state TEXT");
+  await tryAddColumn(db, "mt5_trade_history", "signal_id TEXT");
+  await tryAddColumn(db, "mt5_trade_history", "lifecycle_state TEXT");
+  await tryAddColumn(db, "mt5_trade_history", "execution_decision TEXT");
+  await tryAddColumn(db, "mt5_trade_history", "final_trade_result TEXT");
+  await tryAddColumn(db, "mt5_trade_history", "outcome_bucket TEXT");
+
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_close_time ON mt5_trade_history(close_time DESC)`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_symbol_close_time ON mt5_trade_history(symbol, close_time DESC)`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_entry_side_close_time ON mt5_trade_history(entry_side_real, close_time DESC)`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_setup_close_time ON mt5_trade_history(setup, close_time DESC)`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_regime_close_time ON mt5_trade_history(regime, close_time DESC)`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_mt5_session_close_time ON mt5_trade_history(session, close_time DESC)`).run();
+}
+
+async function tryAddColumn(db, table, columnDef) {
+  try {
+    await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${columnDef}`).run();
+  } catch (err) {
+    const msg = String(err?.message || err).toLowerCase();
+    if (msg.includes("duplicate column") || msg.includes("already exists")) return;
+    throw err;
+  }
+}
+
+function resolvePeriod(pathname, requested) {
+  const byPath = pathname === "/daily"
+    ? "daily"
+    : pathname === "/weekly"
+      ? "weekly"
+      : pathname === "/monthly"
+        ? "monthly"
+        : null;
+
+  const p = (byPath || String(requested || "daily")).trim().toLowerCase();
+  if (!PERIODS.has(p)) throw new Error("Invalid period. Use daily, weekly, or monthly.");
+  return p;
+}
+
+function parseFilters(url) {
+  const symbol = normalizeText(url.searchParams.get("symbol"));
+  const entrySide = normalizeText(url.searchParams.get("entry_side_real") || url.searchParams.get("side"));
+  const closeReason = normalizeText(url.searchParams.get("close_reason"));
+  const accountLogin = normalizeText(url.searchParams.get("account_login") || url.searchParams.get("login"));
+  const setup = normalizeText(url.searchParams.get("setup") || url.searchParams.get("setup_type"));
+  const regime = normalizeText(url.searchParams.get("regime"));
+  const session = normalizeText(url.searchParams.get("session"));
+  const signal_id = normalizeText(url.searchParams.get("signal_id"));
+  const lifecycle_state = normalizeText(url.searchParams.get("lifecycle_state"));
+  const execution_decision = normalizeText(url.searchParams.get("execution_decision"));
+  const final_trade_result = normalizeText(url.searchParams.get("final_trade_result") || url.searchParams.get("outcome"));
+  const outcome_bucket = normalizeText(url.searchParams.get("outcome_bucket"));
+  const timezoneRaw = String(url.searchParams.get("tz") || DEFAULT_TZ).trim() || DEFAULT_TZ;
+  const timezone = timezoneRaw.includes('/') ? timezoneRaw : DEFAULT_TZ;
+  const now = toNullableNumber(url.searchParams.get("now")) || Date.now();
+
+  return {
+    symbol,
+    entry_side_real: entrySide,
+    close_reason: closeReason,
+    account_login: accountLogin,
+    setup,
+    regime,
+    session,
+    signal_id,
+    lifecycle_state,
+    execution_decision,
+    final_trade_result,
+    outcome_bucket,
+    tz: timezone,
+    now
+  };
+}
+
+async function buildPeriodReport(db, period, filters) {
+  const windowNow = computeWindow(period, filters.now, filters.tz, 0);
+  const previous = computeWindow(period, filters.now, filters.tz, 1);
+
+  const currentRows = await fetchTrades(db, windowNow.startMs, windowNow.endMs, filters);
+  const previousRows = await fetchTrades(db, previous.startMs, previous.endMs, filters);
+
+  const current = summarizeTrades(currentRows, period, filters.tz, windowNow);
+  const prev = summarizeTrades(previousRows, period, filters.tz, previous);
+  const comparison = compareSummaries(current, prev);
+
+  return {
+    ok: true,
+    worker: "bex-report-engine-v6-learning-loop",
+    period,
+    timezone: filters.tz,
+    filters: cleanFilters(filters),
+    range: {
+      current: windowMeta(windowNow),
+      previous: windowMeta(previous)
+    },
+    report: current,
+    versus_previous: comparison,
+    notes: buildNotes(current, comparison)
+  };
+}
+
+async function buildComparison(db, period, filters) {
+  const windowNow = computeWindow(period, filters.now, filters.tz, 0);
+  const previous = computeWindow(period, filters.now, filters.tz, 1);
+
+  const currentRows = await fetchTrades(db, windowNow.startMs, windowNow.endMs, filters);
+  const previousRows = await fetchTrades(db, previous.startMs, previous.endMs, filters);
+
+  const current = summarizeTrades(currentRows, period, filters.tz, windowNow);
+  const prev = summarizeTrades(previousRows, period, filters.tz, previous);
+
+  return {
+    ok: true,
+    period,
+    timezone: filters.tz,
+    filters: cleanFilters(filters),
+    current: current.headline,
+    previous: prev.headline,
+    delta: compareSummaries(current, prev)
+  };
+}
+
+async function buildRollingSummary(db, days, filters) {
+  const endMs = filters.now;
+  const startMs = endMs - days * DAY_MS;
+  const rows = await fetchTrades(db, startMs, endMs, filters);
+  const summary = summarizeTrades(rows, `rolling_${days}d`, filters.tz, {
+    label: `${days}d rolling`,
+    startMs,
+    endMs,
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(endMs).toISOString()
+  });
+
+  return {
+    ok: true,
+    worker: "bex-report-engine-v6-learning-loop",
+    days,
+    timezone: filters.tz,
+    filters: cleanFilters(filters),
+    range: {
+      start_ms: startMs,
+      end_ms: endMs,
+      start_iso: new Date(startMs).toISOString(),
+      end_iso: new Date(endMs).toISOString()
+    },
+    summary
+  };
+}
+
+async function fetchTrades(db, startMs, endMs, filters) {
+  const binds = [startMs, endMs];
+  const clauses = [
+    "status = 'CLOSED'",
+    "close_time IS NOT NULL",
+    "close_time >= ?",
+    "close_time < ?"
+  ];
+
+  if (filters.symbol) {
+    clauses.push("symbol = ?");
+    binds.push(filters.symbol);
+  }
+  if (filters.entry_side_real) {
+    clauses.push("entry_side_real = ?");
+    binds.push(filters.entry_side_real);
+  }
+  if (filters.close_reason) {
+    clauses.push("close_reason = ?");
+    binds.push(filters.close_reason);
+  }
+  if (filters.account_login) {
+    clauses.push("account_login = ?");
+    binds.push(filters.account_login);
+  }
+  if (filters.setup) {
+    clauses.push("COALESCE(setup, '') = ?");
+    binds.push(filters.setup);
+  }
+  if (filters.regime) {
+    clauses.push("COALESCE(regime, '') = ?");
+    binds.push(filters.regime);
+  }
+  if (filters.session) {
+    clauses.push("COALESCE(session, '') = ?");
+    binds.push(filters.session);
+  }
+  if (filters.signal_id) {
+    clauses.push("COALESCE(signal_id, '') = ?");
+    binds.push(filters.signal_id);
+  }
+  if (filters.lifecycle_state) {
+    clauses.push("COALESCE(lifecycle_state, '') = ?");
+    binds.push(filters.lifecycle_state);
+  }
+  if (filters.execution_decision) {
+    clauses.push("COALESCE(execution_decision, '') = ?");
+    binds.push(filters.execution_decision);
+  }
+  if (filters.final_trade_result) {
+    clauses.push("COALESCE(final_trade_result, '') = ?");
+    binds.push(filters.final_trade_result);
+  }
+  if (filters.outcome_bucket) {
+    clauses.push("COALESCE(outcome_bucket, '') = ?");
+    binds.push(filters.outcome_bucket);
+  }
+
+  const rs = await db.prepare(`
+    SELECT
+      deal_id,
+      order_id,
+      position_id,
+      account_login,
+      symbol,
+      entry_side_real,
+      closing_deal_side,
+      close_reason,
+      entry_kind,
+      volume,
+      entry_price,
+      exit_price,
+      sl,
+      tp,
+      pnl_gross,
+      commission,
+      swap,
+      fee,
+      pnl_net,
+      magic,
+      comment,
+      open_time,
+      close_time,
+      status,
+      source,
+      synced_at,
+      setup,
+      confidence,
+      regime,
+      session,
+      volatility_state,
+      signal_id,
+      lifecycle_state,
+      execution_decision,
+      final_trade_result,
+      outcome_bucket
+    FROM mt5_trade_history
+    WHERE ${clauses.join(" AND ")}
+    ORDER BY close_time ASC, id ASC
+  `).bind(...binds).all();
+
+  return (rs.results || []).map(normalizeRow);
+}
+
+function normalizeRow(r) {
+  const pnl = num(r.pnl_net);
+  const open = normalizeTimestamp(r.open_time);
+  const close = normalizeTimestamp(r.close_time);
+  const holdMinutes = Number.isFinite(open) && Number.isFinite(close) && close >= open
+    ? round((close - open) / 60000, 2)
+    : null;
+
+  return {
+    deal_id: txt(r.deal_id),
+    symbol: txt(r.symbol),
+    entry_side_real: txt(r.entry_side_real),
+    closing_deal_side: txt(r.closing_deal_side),
+    close_reason: txt(r.close_reason) || "UNKNOWN",
+    account_login: txt(r.account_login),
+    entry_price: toNullableNumber(r.entry_price),
+    exit_price: toNullableNumber(r.exit_price),
+    pnl_net: pnl,
+    pnl_gross: toNullableNumber(r.pnl_gross),
+    volume: toNullableNumber(r.volume),
+    open_time: open,
+    close_time: close,
+    hold_minutes: holdMinutes,
+    synced_at: normalizeTimestamp(r.synced_at),
+    setup: txt(r.setup) || inferFromComment(txt(r.comment), "setup"),
+    confidence: toNullableNumber(r.confidence) ?? inferNumericFromComment(txt(r.comment), "confidence"),
+    regime: txt(r.regime) || inferFromComment(txt(r.comment), "regime"),
+    session: txt(r.session) || inferFromComment(txt(r.comment), "session"),
+    volatility_state: txt(r.volatility_state) || inferFromComment(txt(r.comment), "volatility_state") || inferFromComment(txt(r.comment), "volatility"),
+    signal_id: txt(r.signal_id) || inferFromComment(txt(r.comment), "signal_id"),
+    lifecycle_state: txt(r.lifecycle_state) || inferFromComment(txt(r.comment), "lifecycle_state") || inferFromComment(txt(r.comment), "lifecycle"),
+    execution_decision: txt(r.execution_decision) || inferFromComment(txt(r.comment), "execution_decision"),
+    final_trade_result: txt(r.final_trade_result) || inferFromComment(txt(r.comment), "final_trade_result") || inferOutcomeFromPnl(pnl),
+    outcome_bucket: txt(r.outcome_bucket) || inferFromComment(txt(r.comment), "outcome_bucket") || inferOutcomeFromPnl(pnl),
+    comment: txt(r.comment)
+  };
+}
+
+function inferOutcomeFromPnl(pnl) {
+  if (pnl > 0) return "WIN";
+  if (pnl < 0) return "LOSS";
+  return "FLAT";
+}
+
+function summarizeTrades(rows, period, tz, window) {
+  const totalTrades = rows.length;
+  let wins = 0;
+  let losses = 0;
+  let flats = 0;
+  let grossProfit = 0;
+  let grossLoss = 0;
+  let totalPnl = 0;
+  let sumWin = 0;
+  let sumLoss = 0;
+  let maxWinTrade = null;
+  let maxLossTrade = null;
+  let consecutiveWins = 0;
+  let consecutiveLosses = 0;
+  let bestWinStreak = 0;
+  let worstLossStreak = 0;
+  let currentDrawdown = 0;
+  let maxDrawdown = 0;
+  let equity = 0;
+  let peakEquity = 0;
+  let holdMinutesSum = 0;
+  let holdMinutesCount = 0;
+
+  const bySymbol = new Map();
+  const bySide = new Map();
+  const byDay = new Map();
+  const byHour = new Map();
+  const byReason = new Map();
+  const bySetup = new Map();
+  const byRegime = new Map();
+  const bySession = new Map();
+  const byVolatility = new Map();
+  const byConfidence = new Map();
+  const byOutcome = new Map();
+  const byExecution = new Map();
+  const byLifecycle = new Map();
+
+  for (const row of rows) {
+    const pnl = num(row.pnl_net);
+    totalPnl += pnl;
+    equity += pnl;
+    if (equity > peakEquity) peakEquity = equity;
+    currentDrawdown = peakEquity - equity;
+    if (currentDrawdown > maxDrawdown) maxDrawdown = currentDrawdown;
+
+    if (pnl > 0) {
+      wins++;
+      grossProfit += pnl;
+      sumWin += pnl;
+      consecutiveWins += 1;
+      consecutiveLosses = 0;
+      if (consecutiveWins > bestWinStreak) bestWinStreak = consecutiveWins;
+    } else if (pnl < 0) {
+      losses++;
+      grossLoss += Math.abs(pnl);
+      sumLoss += pnl;
+      consecutiveLosses += 1;
+      consecutiveWins = 0;
+      if (consecutiveLosses > worstLossStreak) worstLossStreak = consecutiveLosses;
+    } else {
+      flats++;
+      consecutiveWins = 0;
+      consecutiveLosses = 0;
+    }
+
+    if (!maxWinTrade || pnl > num(maxWinTrade.pnl_net)) maxWinTrade = row;
+    if (!maxLossTrade || pnl < num(maxLossTrade.pnl_net)) maxLossTrade = row;
+
+    if (Number.isFinite(row.hold_minutes) && row.hold_minutes >= 0 && row.hold_minutes <= 60 * 24 * 14) {
+      holdMinutesSum += row.hold_minutes;
+      holdMinutesCount += 1;
+    }
+
+    bumpBucket(bySymbol, row.symbol || "UNKNOWN", pnl);
+    bumpBucket(bySide, row.entry_side_real || "UNKNOWN", pnl);
+    bumpBucket(byReason, row.close_reason || "UNKNOWN", pnl);
+    bumpBucket(bySetup, row.setup || "UNKNOWN", pnl);
+    bumpBucket(byRegime, row.regime || "UNKNOWN", pnl);
+    bumpBucket(bySession, row.session || "UNKNOWN", pnl);
+    bumpBucket(byVolatility, row.volatility_state || "UNKNOWN", pnl);
+    bumpBucket(byOutcome, row.final_trade_result || inferOutcomeFromPnl(pnl), pnl);
+    bumpBucket(byExecution, row.execution_decision || "UNKNOWN", pnl);
+    bumpBucket(byLifecycle, row.lifecycle_state || "UNKNOWN", pnl);
+
+    const confidenceBucket = confidenceBucketLabel(row.confidence);
+    bumpBucket(byConfidence, confidenceBucket, pnl, confidenceBucketExtras(confidenceBucket));
+
+    const local = getLocalParts(row.close_time, tz);
+    bumpBucket(byDay, local.weekday, pnl, {
+      weekday_index: local.weekdayIndex,
+      date_key: local.dateKey
+    });
+    bumpBucket(byHour, local.hourLabel, pnl, {
+      hour: local.hour,
+      bucket: `${pad2(local.hour)}:00-${pad2((local.hour + 1) % 24)}:00`
+    });
+  }
+
+  const avgWin = wins ? round(sumWin / wins, 2) : 0;
+  const avgLoss = losses ? round(sumLoss / losses, 2) : 0;
+  const profitFactor = grossLoss > 0 ? round(grossProfit / grossLoss, 3) : (grossProfit > 0 ? null : 0);
+  const expectancy = totalTrades ? round(totalPnl / totalTrades, 2) : 0;
+  const avgHoldMinutes = holdMinutesCount ? round(holdMinutesSum / holdMinutesCount, 2) : null;
+
+  const bySymbolList = finalizeBuckets(bySymbol, totalTrades);
+  const bySideList = finalizeBuckets(bySide, totalTrades);
+  const byReasonList = finalizeBuckets(byReason, totalTrades);
+  const bySetupList = finalizeBuckets(bySetup, totalTrades);
+  const byRegimeList = finalizeBuckets(byRegime, totalTrades);
+  const bySessionList = finalizeBuckets(bySession, totalTrades);
+  const byVolatilityList = finalizeBuckets(byVolatility, totalTrades);
+  const byConfidenceList = finalizeBuckets(byConfidence, totalTrades, (a, b) => (a.bucket_order ?? 999) - (b.bucket_order ?? 999));
+  const byDayList = finalizeBuckets(byDay, totalTrades, (a, b) => (a.weekday_index ?? 99) - (b.weekday_index ?? 99));
+  const byHourList = finalizeBuckets(byHour, totalTrades, (a, b) => (a.hour ?? 99) - (b.hour ?? 99));
+
+  const byOutcomeList = finalizeBuckets(byOutcome, totalTrades);
+  const byExecutionList = finalizeBuckets(byExecution, totalTrades);
+  const byLifecycleList = finalizeBuckets(byLifecycle, totalTrades);
+
+  const bestOutcome = chooseBestPositive(filterKnownBuckets(byOutcomeList));
+
+  const bestDay = chooseBestPositive(byDayList);
+  const worstDay = chooseWorstDistinct(byDayList, bestDay);
+  const bestHour = chooseBestPositive(byHourList);
+  const worstHour = chooseWorstDistinct(byHourList, bestHour);
+  const bestSide = chooseBestPositive(bySideList);
+  const worstSide = chooseWorstDistinct(bySideList, bestSide);
+  const bestSymbol = chooseBestPositive(bySymbolList);
+  const worstSymbol = chooseWorstDistinct(bySymbolList, bestSymbol);
+  const bestSetup = chooseBestPositive(filterKnownBuckets(bySetupList));
+  const worstSetup = chooseWorstDistinct(filterKnownBuckets(bySetupList), bestSetup);
+  const bestRegime = chooseBestPositive(filterKnownBuckets(byRegimeList));
+  const worstRegime = chooseWorstDistinct(filterKnownBuckets(byRegimeList), bestRegime);
+  const bestSession = chooseBestPositive(filterKnownBuckets(bySessionList));
+  const worstSession = chooseWorstDistinct(filterKnownBuckets(bySessionList), bestSession);
+  const bestVolatility = chooseBestPositive(filterKnownBuckets(byVolatilityList));
+  const worstVolatility = chooseWorstDistinct(filterKnownBuckets(byVolatilityList), bestVolatility);
+  const bestConfidenceBucket = chooseBestPositive(filterKnownBuckets(byConfidenceList));
+  const worstConfidenceBucket = chooseWorstDistinct(filterKnownBuckets(byConfidenceList), bestConfidenceBucket);
+  const topLossReasons = byReasonList
+    .filter(x => x.losses > 0)
+    .sort((a, b) => b.losses - a.losses || a.net_pnl - b.net_pnl)
+    .slice(0, 5);
+
+  const headline = {
+    trades: totalTrades,
+    wins,
+    losses,
+    flats,
+    win_rate: pct(wins, totalTrades),
+    net_pnl: round(totalPnl, 2),
+    gross_profit: round(grossProfit, 2),
+    gross_loss: round(grossLoss, 2),
+    profit_factor: profitFactor,
+    expectancy,
+    avg_win: avgWin,
+    avg_loss: avgLoss,
+    avg_hold_minutes: avgHoldMinutes,
+    max_drawdown: round(maxDrawdown, 2)
+  };
+
+  return {
+    period,
+    label: window.label,
+    range: windowMeta(window),
+    headline,
+    performance: {
+      total_trades: totalTrades,
+      wins,
+      losses,
+      flats,
+      win_rate: pct(wins, totalTrades),
+      loss_rate: pct(losses, totalTrades),
+      gross_profit: round(grossProfit, 2),
+      gross_loss: round(grossLoss, 2),
+      net_pnl: round(totalPnl, 2),
+      avg_pnl: expectancy,
+      avg_win: avgWin,
+      avg_loss: avgLoss,
+      profit_factor: profitFactor,
+      max_drawdown: round(maxDrawdown, 2),
+      max_win: compactTrade(maxWinTrade),
+      max_loss: compactTrade(maxLossTrade),
+      consecutive_wins_best: bestWinStreak,
+      consecutive_losses_worst: worstLossStreak,
+      avg_hold_minutes: avgHoldMinutes
+    },
+    intelligence: {
+      best_day: bestDay,
+      worst_day: worstDay,
+      best_hour: bestHour,
+      worst_hour: worstHour,
+      best_side: bestSide,
+      worst_side: worstSide,
+      best_symbol: bestSymbol,
+      worst_symbol: worstSymbol,
+      best_setup: bestSetup,
+      worst_setup: worstSetup,
+      best_regime: bestRegime,
+      worst_regime: worstRegime,
+      best_session: bestSession,
+      worst_session: worstSession,
+      best_volatility: bestVolatility,
+      worst_volatility: worstVolatility,
+      best_confidence_bucket: bestConfidenceBucket,
+      worst_confidence_bucket: worstConfidenceBucket,
+      dominant_outcome: bestOutcome,
+      top_loss_reasons: topLossReasons
+    },
+    signal_linkage: buildSignalLinkage(rows),
+    outcome_breakdown: { by_outcome: byOutcomeList },
+    execution_breakdown: { by_execution_decision: byExecutionList },
+    lifecycle_breakdown: { by_lifecycle_state: byLifecycleList },
+    breakdowns: {
+      by_symbol: bySymbolList,
+      by_side: bySideList,
+      by_setup: bySetupList,
+      by_regime: byRegimeList,
+      by_session: bySessionList,
+      by_volatility: byVolatilityList,
+      by_confidence: byConfidenceList,
+      by_outcome: byOutcomeList,
+      by_execution_decision: byExecutionList,
+      by_lifecycle_state: byLifecycleList,
+      by_day_of_week: byDayList,
+      by_hour: byHourList,
+      by_close_reason: byReasonList
+    }
+  };
+}
+
+function buildSignalLinkage(rows) {
+  const total = rows.length;
+  const linked = rows.filter(r => !!r.signal_id).length;
+  const prepared = rows.filter(r => (r.lifecycle_state || '').toUpperCase() === 'PREPARED').length;
+  const closed = rows.filter(r => (r.lifecycle_state || '').toUpperCase() === 'CLOSED').length;
+  const evaluated = rows.filter(r => (r.lifecycle_state || '').toUpperCase() === 'EVALUATED').length;
+  return {
+    total_trades: total,
+    linked_trades: linked,
+    linkage_rate: total ? round((linked / total) * 100, 2) : 0,
+    prepared_count: prepared,
+    closed_count: closed,
+    evaluated_count: evaluated
+  };
+}
+
+function compactTrade(row) {
+  if (!row) return null;
+  return {
+    deal_id: row.deal_id || null,
+    symbol: row.symbol || null,
+    entry_side_real: row.entry_side_real || null,
+    setup: row.setup || null,
+    confidence: toNullableNumber(row.confidence),
+    regime: row.regime || null,
+    session: row.session || null,
+    volatility_state: row.volatility_state || null,
+    lifecycle_state: row.lifecycle_state || null,
+    execution_decision: row.execution_decision || null,
+    final_trade_result: row.final_trade_result || null,
+    outcome_bucket: row.outcome_bucket || null,
+    signal_id: row.signal_id || null,
+    close_reason: row.close_reason || null,
+    pnl_net: round(num(row.pnl_net), 2),
+    close_time: row.close_time || null,
+    close_iso: Number.isFinite(row.close_time) ? new Date(row.close_time).toISOString() : null,
+    hold_minutes: row.hold_minutes
+  };
+}
+
+function bumpBucket(map, key, pnl, extras = {}) {
+  const bucket = map.get(key) || {
+    key,
+    trades: 0,
+    wins: 0,
+    losses: 0,
+    flats: 0,
+    gross_profit: 0,
+    gross_loss: 0,
+    net_pnl: 0,
+    ...extras
+  };
+
+  bucket.trades += 1;
+  bucket.net_pnl += pnl;
+
+  if (pnl > 0) {
+    bucket.wins += 1;
+    bucket.gross_profit += pnl;
+  } else if (pnl < 0) {
+    bucket.losses += 1;
+    bucket.gross_loss += Math.abs(pnl);
+  } else {
+    bucket.flats += 1;
+  }
+
+  map.set(key, bucket);
+}
+
+function finalizeBuckets(map, totalTrades, sorter) {
+  const arr = Array.from(map.values()).map(x => ({
+    ...x,
+    key: x.key,
+    trades: x.trades,
+    wins: x.wins,
+    losses: x.losses,
+    flats: x.flats,
+    win_rate: pct(x.wins, x.trades),
+    trade_share: pct(x.trades, totalTrades),
+    gross_profit: round(x.gross_profit, 2),
+    gross_loss: round(x.gross_loss, 2),
+    net_pnl: round(x.net_pnl, 2),
+    avg_pnl: x.trades ? round(x.net_pnl / x.trades, 2) : 0,
+    profit_factor: x.gross_loss > 0 ? round(x.gross_profit / x.gross_loss, 3) : (x.gross_profit > 0 ? null : 0)
+  }));
+
+  if (sorter) return arr.sort(sorter);
+  return arr.sort((a, b) => b.net_pnl - a.net_pnl || b.win_rate - a.win_rate || b.trades - a.trades);
+}
+
+function chooseBestPositive(items) {
+  if (!items?.length) return null;
+  const sorted = [...items].sort((a, b) => b.net_pnl - a.net_pnl || b.win_rate - a.win_rate || b.trades - a.trades);
+  return sorted[0] || null;
+}
+
+function chooseWorstDistinct(items, bestItem) {
+  if (!items?.length) return null;
+  const sorted = [...items].sort((a, b) => a.net_pnl - b.net_pnl || a.win_rate - b.win_rate || b.losses - a.losses);
+  if (!bestItem) return sorted[0] || null;
+  return sorted.find(x => x.key !== bestItem.key) || null;
+}
+
+function compareSummaries(current, previous) {
+  return {
+    current_trades: current.headline.trades,
+    previous_trades: previous.headline.trades,
+    trade_delta: current.headline.trades - previous.headline.trades,
+    win_rate_delta: round(num(current.headline.win_rate) - num(previous.headline.win_rate), 2),
+    net_pnl_delta: round(num(current.headline.net_pnl) - num(previous.headline.net_pnl), 2),
+    gross_profit_delta: round(num(current.headline.gross_profit) - num(previous.headline.gross_profit), 2),
+    gross_loss_delta: round(num(current.headline.gross_loss) - num(previous.headline.gross_loss), 2),
+    expectancy_delta: round(num(current.headline.expectancy) - num(previous.headline.expectancy), 2),
+    profit_factor_delta: nullableDelta(current.headline.profit_factor, previous.headline.profit_factor),
+    max_drawdown_delta: round(num(current.headline.max_drawdown) - num(previous.headline.max_drawdown), 2),
+    improved: didImprove(current.headline, previous.headline)
+  };
+}
+
+function didImprove(cur, prev) {
+  const curNet = num(cur.net_pnl);
+  const prevNet = num(prev.net_pnl);
+  const curWr = num(cur.win_rate);
+  const prevWr = num(prev.win_rate);
+  const curDd = num(cur.max_drawdown);
+  const prevDd = num(prev.max_drawdown);
+
+  if (curNet > prevNet) return true;
+  if (curNet < prevNet) return false;
+  if (curWr > prevWr) return true;
+  if (curWr < prevWr) return false;
+  return curDd <= prevDd;
+}
+
+function buildNotes(current, comparison) {
+  const notes = [];
+  const h = current.headline;
+
+  if (!h.trades) {
+    notes.push("No closed trades found for this period.");
+    return notes;
+  }
+
+  notes.push(comparison.improved
+    ? `Performance improved versus previous period. Net PnL delta: ${fmt(comparison.net_pnl_delta)}.`
+    : `Performance weakened versus previous period. Net PnL delta: ${fmt(comparison.net_pnl_delta)}.`);
+
+  if (current.intelligence.best_day?.key) {
+    notes.push(`Best day: ${current.intelligence.best_day.key} (${fmt(current.intelligence.best_day.net_pnl)} net).`);
+  }
+  if (current.intelligence.best_hour?.bucket) {
+    notes.push(`Best hour: ${current.intelligence.best_hour.bucket} (${fmt(current.intelligence.best_hour.net_pnl)} net).`);
+  }
+  if (current.intelligence.best_side?.key) {
+    notes.push(`Best side: ${current.intelligence.best_side.key} (${fmt(current.intelligence.best_side.net_pnl)} net, ${current.intelligence.best_side.win_rate}% win rate).`);
+  }
+  if (current.intelligence.best_setup?.key && current.intelligence.best_setup.key !== "UNKNOWN") {
+    notes.push(`Best setup: ${current.intelligence.best_setup.key} (${fmt(current.intelligence.best_setup.net_pnl)} net).`);
+  }
+  if (current.intelligence.best_regime?.key && current.intelligence.best_regime.key !== "UNKNOWN") {
+    notes.push(`Best regime: ${current.intelligence.best_regime.key} (${fmt(current.intelligence.best_regime.net_pnl)} net).`);
+  }
+  if (current.intelligence.best_session?.key && current.intelligence.best_session.key !== "UNKNOWN") {
+    notes.push(`Best session: ${current.intelligence.best_session.key} (${fmt(current.intelligence.best_session.net_pnl)} net).`);
+  }
+  if (current.intelligence.best_confidence_bucket?.key && current.intelligence.best_confidence_bucket.key !== "UNKNOWN") {
+    notes.push(`Best confidence bucket: ${current.intelligence.best_confidence_bucket.key}.`);
+  }
+  if (current.intelligence.top_loss_reasons?.[0]?.key) {
+    notes.push(`Main loss reason bucket: ${current.intelligence.top_loss_reasons[0].key}.`);
+  }
+
+  return notes;
+}
+
+function fmt(n) {
+  const x = num(n);
+  if (x > 0) return `+${round(x, 2)}`;
+  return String(round(x, 2));
+}
+
+function cleanFilters(filters) {
+  return {
+    symbol: filters.symbol || null,
+    entry_side_real: filters.entry_side_real || null,
+    close_reason: filters.close_reason || null,
+    account_login: filters.account_login || null
+  };
+}
+
+function windowMeta(w) {
+  return {
+    label: w.label,
+    start_ms: w.startMs,
+    end_ms: w.endMs,
+    start_iso: w.startIso,
+    end_iso: w.endIso
+  };
+}
+
+function computeWindow(period, nowMs, tz, back = 0) {
+  const d = new Date(nowMs);
+  const parts = getZonedDateParts(d, tz);
+
+  if (period === "daily") {
+    const start = zonedMidnightUtc(parts.year, parts.month, parts.day, tz) - back * DAY_MS;
+    const end = start + DAY_MS;
+    const target = getLocalParts(start + 1000, tz);
+    return {
+      label: `${target.dateKey} daily`,
+      startMs: start,
+      endMs: end,
+      startIso: new Date(start).toISOString(),
+      endIso: new Date(end).toISOString()
+    };
+  }
+
+  if (period === "weekly") {
+    const dayMidnight = zonedMidnightUtc(parts.year, parts.month, parts.day, tz);
+    const targetLocal = getLocalParts(dayMidnight + 1000, tz);
+    const offsetToMonday = (targetLocal.weekdayIndex + 6) % 7;
+    const start = dayMidnight - offsetToMonday * DAY_MS - back * 7 * DAY_MS;
+    const end = start + 7 * DAY_MS;
+    const startLocal = getLocalParts(start + 1000, tz);
+    return {
+      label: `${startLocal.dateKey} weekly`,
+      startMs: start,
+      endMs: end,
+      startIso: new Date(start).toISOString(),
+      endIso: new Date(end).toISOString()
+    };
+  }
+
+  if (period === "monthly") {
+    let year = parts.year;
+    let month = parts.month - back;
+    while (month <= 0) {
+      month += 12;
+      year -= 1;
+    }
+    const start = zonedMidnightUtc(year, month, 1, tz);
+    let nextYear = year;
+    let nextMonth = month + 1;
+    if (nextMonth > 12) {
+      nextMonth = 1;
+      nextYear += 1;
+    }
+    const end = zonedMidnightUtc(nextYear, nextMonth, 1, tz);
+    return {
+      label: `${year}-${pad2(month)} monthly`,
+      startMs: start,
+      endMs: end,
+      startIso: new Date(start).toISOString(),
+      endIso: new Date(end).toISOString()
+    };
+  }
+
+  throw new Error("Unsupported period");
+}
+
+function getZonedDateParts(date, tz) {
+  const dtf = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+    weekday: "short"
+  });
+
+  const parts = dtf.formatToParts(date);
+  const out = {};
+  for (const p of parts) {
+    if (p.type !== "literal") out[p.type] = p.value;
+  }
+  return {
+    year: parseInt(out.year, 10),
+    month: parseInt(out.month, 10),
+    day: parseInt(out.day, 10),
+    hour: parseInt(out.hour, 10),
+    minute: parseInt(out.minute, 10),
+    second: parseInt(out.second, 10),
+    weekdayShort: out.weekday
+  };
+}
+
+function zonedMidnightUtc(year, month, day, tz) {
+  const approx = Date.UTC(year, month - 1, day, 0, 0, 0);
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false
+  });
+  const parts = dtf.formatToParts(new Date(approx));
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== "literal") map[p.type] = p.value;
+  }
+  const asUtc = Date.UTC(
+    parseInt(map.year, 10),
+    parseInt(map.month, 10) - 1,
+    parseInt(map.day, 10),
+    parseInt(map.hour, 10),
+    parseInt(map.minute, 10),
+    parseInt(map.second, 10)
+  );
+  const offsetMs = asUtc - approx;
+  return Date.UTC(year, month - 1, day, 0, 0, 0) - offsetMs;
+}
+
+function getLocalParts(ts, tz) {
+  const dtf = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+    weekday: "long"
+  });
+  const parts = dtf.formatToParts(new Date(ts));
+  const out = {};
+  for (const p of parts) {
+    if (p.type !== "literal") out[p.type] = p.value;
+  }
+  const weekday = out.weekday || "Unknown";
+  const weekdayIndex = weekdayToIndex(weekday);
+  const hour = parseInt(out.hour, 10);
+  return {
+    year: parseInt(out.year, 10),
+    month: parseInt(out.month, 10),
+    day: parseInt(out.day, 10),
+    hour,
+    minute: parseInt(out.minute, 10),
+    second: parseInt(out.second, 10),
+    weekday,
+    weekdayIndex,
+    hourLabel: `${pad2(hour)}:00-${pad2((hour + 1) % 24)}:00`,
+    dateKey: `${out.year}-${out.month}-${out.day}`
+  };
+}
+
+function weekdayToIndex(name) {
+  const value = String(name || "").toLowerCase();
+  const map = {
+    monday: 1,
+    tuesday: 2,
+    wednesday: 3,
+    thursday: 4,
+    friday: 5,
+    saturday: 6,
+    sunday: 7
+  };
+  return map[value] || 99;
+}
+
+function nullableDelta(a, b) {
+  if (!Number.isFinite(Number(a)) || !Number.isFinite(Number(b))) return null;
+  return round(Number(a) - Number(b), 3);
+}
+
+function filterKnownBuckets(items) {
+  return (items || []).filter(x => x.key && x.key !== "UNKNOWN");
+}
+
+function confidenceBucketLabel(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "UNKNOWN";
+  if (n < 40) return "<40";
+  if (n < 50) return "40-49";
+  if (n < 60) return "50-59";
+  if (n < 70) return "60-69";
+  if (n < 80) return "70-79";
+  return "80+";
+}
+
+function confidenceBucketExtras(label) {
+  const orderMap = {
+    "<40": 1,
+    "40-49": 2,
+    "50-59": 3,
+    "60-69": 4,
+    "70-79": 5,
+    "80+": 6,
+    "UNKNOWN": 999
+  };
+  return { bucket_order: orderMap[label] ?? 999 };
+}
+
+function inferFromComment(comment, field) {
+  const meta = parseSignalMetadata(comment);
+  if (!meta) return "";
+  const value = meta[field];
+  return typeof value === "string" ? value.trim().toUpperCase() : "";
+}
+
+function inferNumericFromComment(comment, field) {
+  const meta = parseSignalMetadata(comment);
+  if (!meta) return null;
+  const value = Number(meta[field]);
+  return Number.isFinite(value) ? value : null;
+}
+
+function parseSignalMetadata(comment) {
+  const raw = String(comment || "").trim();
+  if (!raw) return null;
+
+  const upper = raw.toUpperCase();
+  if (!upper.startsWith("BEX|")) return null;
+
+  const payload = raw.slice(4).trim();
+  if (!payload) return null;
+
+  if (payload.startsWith("{") && payload.endsWith("}")) {
+    try {
+      const obj = JSON.parse(payload);
+      return {
+        setup: txt(obj.setup).toUpperCase(),
+        confidence: toNullableNumber(obj.confidence),
+        regime: txt(obj.regime).toUpperCase(),
+        session: txt(obj.session).toUpperCase(),
+        volatility_state: txt(obj.volatility_state || obj.volatility).toUpperCase(),
+        signal_id: txt(obj.signal_id || obj.id)
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  const parts = payload.split("|").map(x => String(x || "").trim());
+  if (parts.length >= 6) {
+    return {
+      setup: (parts[0] || "").toUpperCase(),
+      confidence: toNullableNumber(parts[1]),
+      regime: (parts[2] || "").toUpperCase(),
+      session: (parts[3] || "").toUpperCase(),
+      volatility_state: (parts[4] || "").toUpperCase(),
+      signal_id: parts[5] || ""
+    };
+  }
+
+  return null;
+}
+
+function normalizeText(v) {
+  const s = String(v || "").trim().toUpperCase();
+  return s || "";
+}
+
+function txt(v) {
+  return String(v || "").trim();
+}
+
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function toNullableNumber(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizeTimestamp(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n < 100000000000 ? Math.round(n * 1000) : Math.round(n);
+}
+
+function pct(a, b) {
+  const x = Number(a || 0);
+  const y = Number(b || 0);
+  if (!y) return 0;
+  return round((x / y) * 100, 2);
+}
+
+function round(n, d = 2) {
+  const p = 10 ** d;
+  return Math.round((Number(n) + Number.EPSILON) * p) / p;
+}
+
+function clampInt(v, fallback, min, max) {
+  const n = parseInt(v, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}

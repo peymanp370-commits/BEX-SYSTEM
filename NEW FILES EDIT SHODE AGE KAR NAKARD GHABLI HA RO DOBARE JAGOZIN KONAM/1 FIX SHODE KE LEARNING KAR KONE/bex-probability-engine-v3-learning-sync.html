@@ -1,0 +1,109 @@
+<script type="module">
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    try {
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-probability-engine",
+          version: "v7.4-learning-sync",
+          hasDB: !!env.DB
+        });
+      }
+
+      if (url.pathname === "/analyze") {
+        const symbol = normalize(url.searchParams.get("symbol"));
+        const setup = normalize(url.searchParams.get("setup"));
+
+        if (!symbol) {
+          return json({ ok: false, error: "missing_symbol" }, 400);
+        }
+
+        const stats = await getStats(env, symbol, setup);
+
+        return json({
+          ok: true,
+          symbol,
+          setup,
+          stats,
+          bias: buildBias(stats)
+        });
+      }
+
+      return json({ ok: false }, 404);
+
+    } catch (err) {
+      return json({ ok: false, error: err.message }, 500);
+    }
+  }
+};
+
+// ======================
+// 📊 STATS
+// ======================
+
+async function getStats(env, symbol, setup) {
+  let query = `
+    SELECT
+      COUNT(*) as total,
+      SUM(CASE WHEN outcome_type = 'WIN' THEN 1 ELSE 0 END) as wins,
+      SUM(CASE WHEN outcome_type = 'LOSS' THEN 1 ELSE 0 END) as losses,
+      SUM(CASE WHEN outcome_type = 'SCRATCH' THEN 1 ELSE 0 END) as scratch,
+      AVG(pnl_net) as avg_pnl
+    FROM mt5_trade_history
+    WHERE symbol = ?
+  `;
+
+  const binds = [symbol];
+
+  if (setup) {
+    query += ` AND setup_type = ?`;
+    binds.push(setup);
+  }
+
+  const row = await env.DB.prepare(query).bind(...binds).first();
+
+  return row || {};
+}
+
+// ======================
+// 🧠 BUILD BIAS (SOFT ONLY)
+// ======================
+
+function buildBias(stats) {
+  const total = stats.total || 0;
+  if (total < 10) {
+    return {
+      confidence_shift: 0,
+      note: "not enough data"
+    };
+  }
+
+  const winRate = (stats.wins || 0) / total;
+
+  let shift = 0;
+
+  if (winRate > 0.6) shift = +0.1;
+  if (winRate < 0.4) shift = -0.1;
+
+  return {
+    win_rate: winRate,
+    confidence_shift: shift,
+    sample_size: total
+  };
+}
+
+// ======================
+function normalize(v) {
+  return String(v || "").toUpperCase();
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json" }
+  });
+}
+</script>

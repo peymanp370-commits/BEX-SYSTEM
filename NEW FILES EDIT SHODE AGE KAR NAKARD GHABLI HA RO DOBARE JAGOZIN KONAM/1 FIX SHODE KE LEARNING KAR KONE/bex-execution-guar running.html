@@ -1,0 +1,1876 @@
+const DEFAULT_SYMBOLS = ["XAUUSD", "XAGUSD", "XAUCAD", "XAGCAD"];
+const DEFAULT_MIN_CONFIDENCE = 45;
+const DEFAULT_XAG_MIN_CONFIDENCE = 38;
+const DEFAULT_MIN_RR = 1.15;
+const DEFAULT_COOLDOWN_MINUTES = 0;
+const DEFAULT_DUP_LOOKBACK_MINUTES = 0;
+
+function buildSignalFingerprint(symbol, side, setup, entry, sl, tp) {
+  const sym = String(symbol || "").toUpperCase().trim() || "NA";
+  const direction = String(side || "").toUpperCase().trim() || "NA";
+  const setupName = String(setup || "").toUpperCase().trim() || "NA";
+
+  const norm = (value) => Number.isFinite(Number(value)) ? Number(value).toFixed(3) : "na";
+
+  return [sym, direction, setupName, norm(entry), norm(sl), norm(tp)].join("|");
+}
+
+async function safeParseJson(value) {
+  if (value == null) return { ok: false, raw: null };
+  if (typeof value === "object" && typeof value.text !== "function") return value;
+
+  if (typeof value === "string") {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return { ok: false, raw: value };
+    }
+  }
+
+  try {
+    if (typeof value.json === "function") return await value.json();
+  } catch {}
+
+  try {
+    if (typeof value.text === "function") {
+      const raw = await value.text();
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return { ok: false, raw };
+      }
+    }
+  } catch {}
+
+  return { ok: false, raw: null };
+}
+
+
+const BEXCanonicalSignal = (() => {
+  const CANONICAL_SCHEMA_VERSION = "bex-signal-schema-canonical.v1";
+
+  function isNum(v) {
+    return typeof v === "number" && Number.isFinite(v);
+  }
+
+  function toNum(v) {
+    if (isNum(v)) return v;
+    if (typeof v === "string" && v.trim() !== "") {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    }
+    return null;
+  }
+
+  function firstDefined() {
+    for (let i = 0; i < arguments.length; i++) {
+      const v = arguments[i];
+      if (v !== undefined && v !== null) return v;
+    }
+    return null;
+  }
+
+  function asUpper(v) {
+    return typeof v === "string" ? v.trim().toUpperCase() : null;
+  }
+
+  function clone(obj) {
+    try {
+      return JSON.parse(JSON.stringify(obj || {}));
+    } catch (e) {
+      return obj || {};
+    }
+  }
+
+  function makeSignalId(input) {
+    const ts = Date.now();
+    const symbol =
+      firstDefined(
+        input && input.symbol,
+        input && input.meta && input.meta.symbol,
+        input && input.signal && input.signal.symbol,
+        "UNKNOWN"
+      ) || "UNKNOWN";
+
+    const side =
+      firstDefined(
+        input && input.side,
+        input && input.signal && input.signal.side,
+        input && input.selected_side,
+        "NA"
+      ) || "NA";
+
+    return "sig_" + symbol + "_" + side + "_" + ts + "_" + Math.random().toString(36).slice(2, 8);
+  }
+
+  function unwrapCandidate(input) {
+    if (!input || typeof input !== "object") {
+      return { root: {}, candidate: {}, source_path: "empty" };
+    }
+
+    if (input.top_candidate && typeof input.top_candidate === "object") {
+      return { root: input, candidate: input.top_candidate, source_path: "top_candidate" };
+    }
+
+    if (Array.isArray(input.setup_candidates) && input.setup_candidates[0]) {
+      return { root: input, candidate: input.setup_candidates[0], source_path: "setup_candidates[0]" };
+    }
+
+    if (input.candidate && typeof input.candidate === "object") {
+      return { root: input, candidate: input.candidate, source_path: "candidate" };
+    }
+
+    if (input.signal && typeof input.signal === "object") {
+      return { root: input, candidate: input.signal, source_path: "signal" };
+    }
+
+    return { root: input, candidate: input, source_path: "root" };
+  }
+
+  function normalizeSide() {
+    const raw = asUpper(firstDefined.apply(null, arguments));
+    if (raw === "BUY" || raw === "SELL") return raw;
+    return null;
+  }
+
+  function normalizeSetupType() {
+    const raw = firstDefined.apply(null, arguments);
+    if (!raw || typeof raw !== "string") return null;
+    return raw.trim().toUpperCase();
+  }
+
+  function extractSetupZone(root, candidate) {
+    const rawZone = firstDefined(
+      candidate && candidate.setup_zone,
+      root && root.setup_zone,
+      null
+    ) || {};
+
+    const referenceEntry = toNum(
+      firstDefined(
+        rawZone.reference_entry,
+        candidate && candidate.reference_entry,
+        candidate && candidate.entry,
+        root && root.reference_entry,
+        root && root.entry,
+        root && root.signal && root.signal.entry
+      )
+    );
+
+    const atr = toNum(
+      firstDefined(
+        rawZone.atr,
+        candidate && candidate.atr,
+        root && root.atr,
+        root && root.signal && root.signal.atr
+      )
+    );
+
+    return {
+      reference_entry: referenceEntry,
+      atr: atr
+    };
+  }
+
+  function extractPrices(root, candidate, setupZone) {
+    const entry = toNum(
+      firstDefined(
+        candidate && candidate.entry,
+        root && root.entry,
+        candidate && candidate.reference_entry,
+        setupZone && setupZone.reference_entry
+      )
+    );
+
+    const sl = toNum(
+      firstDefined(
+        candidate && candidate.sl,
+        root && root.sl,
+        candidate && candidate.sl_reference,
+        root && root.sl_reference
+      )
+    );
+
+    const tp = toNum(
+      firstDefined(
+        candidate && candidate.tp,
+        root && root.tp,
+        candidate && candidate.tp_reference,
+        root && root.tp_reference
+      )
+    );
+
+    const slReference = toNum(
+      firstDefined(
+        candidate && candidate.sl_reference,
+        root && root.sl_reference,
+        sl
+      )
+    );
+
+    const tpReference = toNum(
+      firstDefined(
+        candidate && candidate.tp_reference,
+        root && root.tp_reference,
+        tp
+      )
+    );
+
+    return {
+      entry: entry,
+      sl: sl,
+      tp: tp,
+      sl_reference: slReference,
+      tp_reference: tpReference
+    };
+  }
+
+  function extractConfidence(root, candidate) {
+    const confidence = toNum(
+      firstDefined(
+        candidate && candidate.confidence,
+        root && root.confidence,
+        candidate && candidate.score,
+        root && root.score,
+        candidate && candidate.score_in,
+        root && root.score_in,
+        candidate && candidate.final_score,
+        root && root.final_score
+      )
+    );
+
+    const finalConfidence = toNum(
+      firstDefined(
+        candidate && candidate.final_confidence,
+        root && root.final_confidence,
+        candidate && candidate.final_score,
+        root && root.final_score,
+        confidence
+      )
+    );
+
+    return {
+      confidence: confidence,
+      final_confidence: finalConfidence
+    };
+  }
+
+  function toCanonicalSignal(input) {
+    const unwrapped = unwrapCandidate(input);
+    const root = clone(unwrapped.root);
+    const candidate = clone(unwrapped.candidate);
+
+    const setupZone = extractSetupZone(root, candidate);
+    const prices = extractPrices(root, candidate, setupZone);
+    const conf = extractConfidence(root, candidate);
+
+    return {
+      schema_version: CANONICAL_SCHEMA_VERSION,
+      signal_id: firstDefined(
+        root && root.signal_id,
+        candidate && candidate.signal_id,
+        root && root.id,
+        candidate && candidate.id,
+        makeSignalId(root)
+      ),
+      symbol: firstDefined(
+        root && root.symbol,
+        candidate && candidate.symbol,
+        root && root.meta && root.meta.symbol,
+        root && root.signal && root.signal.symbol,
+        null
+      ),
+      side: normalizeSide(
+        candidate && candidate.side,
+        root && root.side,
+        root && root.selected_side,
+        candidate && candidate.selected_side,
+        root && root.signal && root.signal.side
+      ),
+      setup_type: normalizeSetupType(
+        candidate && candidate.setup_type,
+        root && root.setup_type,
+        candidate && candidate.type,
+        root && root.type,
+        candidate && candidate.selected_setup,
+        root && root.selected_setup,
+        root && root.signal && root.signal.type
+      ),
+      entry_mode: firstDefined(
+        root && root.entry_mode,
+        candidate && candidate.entry_mode,
+        "LIMIT_OR_MARKET"
+      ),
+      confidence: conf.confidence,
+      final_confidence: conf.final_confidence,
+      setup_zone: {
+        reference_entry: setupZone.reference_entry,
+        atr: setupZone.atr
+      },
+      entry: prices.entry,
+      sl: prices.sl,
+      tp: prices.tp,
+      sl_reference: prices.sl_reference,
+      tp_reference: prices.tp_reference,
+      signal_ts: toNum(
+        firstDefined(
+          root && root.signal_ts,
+          candidate && candidate.signal_ts,
+          root && root.timestamp,
+          candidate && candidate.timestamp,
+          Date.now()
+        )
+      ),
+      freshness_window_ms: toNum(
+        firstDefined(
+          root && root.freshness_window_ms,
+          candidate && candidate.freshness_window_ms,
+          5 * 60 * 1000
+        )
+      ),
+      meta: {
+        engine: firstDefined(
+          root && root.meta && root.meta.engine,
+          candidate && candidate.meta && candidate.meta.engine,
+          root && root.engine,
+          "signal-engine"
+        ),
+        tf: firstDefined(
+          root && root.meta && root.meta.tf,
+          candidate && candidate.meta && candidate.meta.tf,
+          root && root.tf,
+          candidate && candidate.tf,
+          null
+        ),
+        source_path: unwrapped.source_path
+      },
+      raw: {
+        root_keys: Object.keys(root || {}),
+        candidate_keys: Object.keys(candidate || {})
+      }
+    };
+  }
+
+  function validateCanonicalSignal(sig) {
+    const errors = [];
+
+    if (!sig || typeof sig !== "object") {
+      return { ok: false, errors: ["invalid_signal_object"] };
+    }
+
+    if (!sig.signal_id) errors.push("missing_signal_id");
+    if (!sig.symbol) errors.push("missing_symbol");
+    if (!sig.side) errors.push("missing_side");
+    if (!sig.setup_type) errors.push("missing_setup_type");
+
+    if (!isNum(sig.entry) && !(sig.setup_zone && isNum(sig.setup_zone.reference_entry))) {
+      errors.push("missing_reference_entry");
+    }
+
+    if (!isNum(sig.sl) && !isNum(sig.sl_reference)) {
+      errors.push("missing_sl");
+    }
+
+    if (!isNum(sig.tp) && !isNum(sig.tp_reference)) {
+      errors.push("missing_tp");
+    }
+
+    return {
+      ok: errors.length === 0,
+      errors: errors
+    };
+  }
+
+  function normalizeIncomingSignal(input) {
+    const canonical = toCanonicalSignal(input);
+    const validation = validateCanonicalSignal(canonical);
+
+    return {
+      ok: validation.ok,
+      canonical: canonical,
+      errors: validation.errors
+    };
+  }
+
+  return {
+    version: CANONICAL_SCHEMA_VERSION,
+    unwrapCandidate: unwrapCandidate,
+    toCanonicalSignal: toCanonicalSignal,
+    validateCanonicalSignal: validateCanonicalSignal,
+    normalizeIncomingSignal: normalizeIncomingSignal
+  };
+})();
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    try {
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: corsHeaders() });
+      }
+
+      if (url.pathname === "/health") {
+        if (env.DB) await ensureTables(env);
+
+        return json({
+          ok: true,
+          worker: "bex-execution-guard",
+          version: "v7.4.0-execution-plan-aware-shadow-learning-xag-learner",
+          now: Date.now(),
+          hasDB: !!env.DB,
+          hasSIGNAL_ENGINE: !!env.SIGNAL_ENGINE,
+          hasBRAIN: !!env.BRAIN,
+          hasREGIME: !!env.REGIME,
+          hasVOLATILITY: !!env.VOLATILITY,
+          hasLIQUIDITY: !!env.LIQUIDITY,
+          hasMACRO: !!env.MACRO,
+          hasSESSION: !!env.SESSION,
+          hasINTELLIGENCE: !!env.INTELLIGENCE,
+          hasPOSITION_ENGINE: !!env.POSITION_ENGINE,
+          min_confidence: getMinConfidence(env),
+          min_confidence_by_symbol: { XAUUSD: getMinConfidenceForSymbol(env, "XAUUSD"), XAGUSD: getMinConfidenceForSymbol(env, "XAGUSD") },
+          min_rr: getMinRR(env),
+          cooldown_minutes: getCooldownMinutes(env),
+          duplicate_lookback_minutes: getDuplicateLookbackMinutes(env),
+          apply_gold_macro_to_silver: shouldApplyGoldMacroToSilver(env),
+          endpoints: ["/health", "/check?symbol=XAUUSD", "/check?symbol=XAGUSD", "/prepare?symbol=XAUUSD", "/recent", "/stats?limit=100", "/shadow/recent", "/shadow/stats", "/xag/debug"]
+        });
+      }
+
+      if (url.pathname === "/recent") {
+        if (!env.DB) return json({ ok: true, hasDB: false, decisions: [] });
+
+        await ensureTables(env);
+        const limit = clampInt(url.searchParams.get("limit"), 20, 1, 100);
+        const symbol = normalizeSymbol(url.searchParams.get("symbol") || "");
+
+        const rows = symbol
+          ? await env.DB.prepare(`
+              SELECT symbol, side, status, reason, confidence, created_at
+              FROM guard_decisions
+              WHERE symbol = ?
+              ORDER BY created_at DESC
+              LIMIT ?
+            `).bind(symbol, limit).all()
+          : await env.DB.prepare(`
+              SELECT symbol, side, status, reason, confidence, created_at
+              FROM guard_decisions
+              ORDER BY created_at DESC
+              LIMIT ?
+            `).bind(limit).all();
+
+        return json({ ok: true, hasDB: true, decisions: rows.results || [] });
+      }
+
+      if (url.pathname === "/stats") {
+        if (!env.DB) return json({ ok: true, hasDB: false, limit: 0, stats: emptyStats() });
+
+        await ensureTables(env);
+        const limit = clampInt(url.searchParams.get("limit"), 100, 10, 500);
+        const symbol = normalizeSymbol(url.searchParams.get("symbol") || "");
+
+        const rows = symbol
+          ? await env.DB.prepare(`
+              SELECT symbol, side, status, reason, confidence, payload, created_at
+              FROM guard_decisions
+              WHERE symbol = ?
+              ORDER BY created_at DESC
+              LIMIT ?
+            `).bind(symbol, limit).all()
+          : await env.DB.prepare(`
+              SELECT symbol, side, status, reason, confidence, payload, created_at
+              FROM guard_decisions
+              ORDER BY created_at DESC
+              LIMIT ?
+            `).bind(limit).all();
+
+        const decisions = Array.isArray(rows?.results) ? rows.results : [];
+        return json({
+          ok: true,
+          hasDB: true,
+          limit,
+          symbol: symbol || null,
+          sample_size: decisions.length,
+          stats: buildDecisionStats(decisions)
+        });
+      }
+
+
+      if (url.pathname === "/shadow/recent") {
+        if (!env.DB) return json({ ok: true, hasDB: false, observations: [] });
+
+        await ensureTables(env);
+        const limit = clampInt(url.searchParams.get("limit"), 25, 1, 200);
+        const symbol = normalizeSymbol(url.searchParams.get("symbol") || "");
+
+        const rows = symbol
+          ? await env.DB.prepare(`
+              SELECT symbol, side, setup_type, session, regime, volatility, status, reason, confidence_before, confidence_after, minutes_since_same_symbol, minutes_since_same_side, created_at
+              FROM shadow_learning_observations
+              WHERE symbol = ?
+              ORDER BY created_at DESC
+              LIMIT ?
+            `).bind(symbol, limit).all()
+          : await env.DB.prepare(`
+              SELECT symbol, side, setup_type, session, regime, volatility, status, reason, confidence_before, confidence_after, minutes_since_same_symbol, minutes_since_same_side, created_at
+              FROM shadow_learning_observations
+              ORDER BY created_at DESC
+              LIMIT ?
+            `).bind(limit).all();
+
+        return json({ ok: true, hasDB: true, observations: rows.results || [] });
+      }
+
+      if (url.pathname === "/shadow/stats") {
+        if (!env.DB) return json({ ok: true, hasDB: false, stats: {} });
+
+        await ensureTables(env);
+        const symbol = normalizeSymbol(url.searchParams.get("symbol") || "");
+        const limit = clampInt(url.searchParams.get("limit"), 500, 20, 2000);
+
+        const rows = symbol
+          ? await env.DB.prepare(`
+              SELECT symbol, side, session, status, reason, minutes_since_same_symbol, minutes_since_same_side, confidence_before, confidence_after, created_at
+              FROM shadow_learning_observations
+              WHERE symbol = ?
+              ORDER BY created_at DESC
+              LIMIT ?
+            `).bind(symbol, limit).all()
+          : await env.DB.prepare(`
+              SELECT symbol, side, session, status, reason, minutes_since_same_symbol, minutes_since_same_side, confidence_before, confidence_after, created_at
+              FROM shadow_learning_observations
+              ORDER BY created_at DESC
+              LIMIT ?
+            `).bind(limit).all();
+
+        const observations = Array.isArray(rows?.results) ? rows.results : [];
+        return json({
+          ok: true,
+          hasDB: true,
+          symbol: symbol || null,
+          limit,
+          sample_size: observations.length,
+          stats: buildShadowLearningStats(observations)
+        });
+      }
+
+      if (url.pathname === "/xag/debug") {
+        if (!env.DB) return json({ ok: true, hasDB: false, symbol: "XAGUSD", stats: emptyStats() });
+
+        await ensureTables(env);
+        const limit = clampInt(url.searchParams.get("limit"), 200, 20, 1000);
+        const rows = await env.DB.prepare(`
+          SELECT symbol, side, status, reason, confidence, payload, created_at
+          FROM guard_decisions
+          WHERE symbol = 'XAGUSD'
+          ORDER BY created_at DESC
+          LIMIT ?
+        `).bind(limit).all();
+
+        const decisions = Array.isArray(rows?.results) ? rows.results : [];
+        const shadow = await env.DB.prepare(`
+          SELECT status, reason, session, minutes_since_same_symbol, minutes_since_same_side, created_at
+          FROM shadow_learning_observations
+          WHERE symbol = 'XAGUSD'
+          ORDER BY created_at DESC
+          LIMIT ?
+        `).bind(limit).all();
+
+        return json({
+          ok: true,
+          hasDB: true,
+          symbol: 'XAGUSD',
+          sample_size: decisions.length,
+          stats: buildDecisionStats(decisions),
+          shadow_stats: buildShadowLearningStats(Array.isArray(shadow?.results) ? shadow.results : [])
+        });
+      }
+
+      if (url.pathname === "/prepare") {
+        const symbol = normalizeSymbol(url.searchParams.get("symbol") || "XAUUSD");
+        const signalPayload = await fetchSignal(env, symbol);
+        const prepared = await fetchPreparedPlan(env, symbol, signalPayload?.signal || null);
+        const status = prepared?.status || (prepared?.ok === false ? 500 : 200);
+        return json(prepared, status);
+      }
+
+      if (url.pathname === "/check") {
+        const symbol = normalizeSymbol(url.searchParams.get("symbol") || "XAUUSD");
+        if (!DEFAULT_SYMBOLS.includes(symbol)) {
+          return json({ ok: false, allowed: false, reason: "unsupported_symbol", symbol }, 400);
+        }
+
+        if (env.DB) await ensureTables(env);
+
+        const signalPayload = await fetchSignal(env, symbol);
+        if (!signalPayload.ok) {
+          return json({ ok: false, allowed: false, symbol, stage: "signal-engine", reason: signalPayload.error || "signal_engine_failed" }, 500);
+        }
+
+        if (!signalPayload.signal) {
+          await storeDecision(env, {
+            symbol,
+            side: null,
+            status: "BLOCKED",
+            reason: signalPayload.note || "no_valid_setup",
+            confidence: null
+          });
+
+          return json({
+            ok: true,
+            allowed: false,
+            symbol,
+            stage: "signal-engine",
+            reason: signalPayload.note || "no_valid_setup"
+          });
+        }
+
+        const normalizedSignal = BEXCanonicalSignal.normalizeIncomingSignal(signalPayload.signal || {});
+        const signal = normalizedSignal.canonical || {};
+        const side = String(signal.side || "").toUpperCase().trim();
+        const confidence = toNullableNumber(signal.final_confidence ?? signal.confidence);
+
+        if (!normalizedSignal.ok) {
+          return block(env, symbol, side, "signal-schema", "invalid_canonical_signal", {
+            errors: normalizedSignal.errors,
+            canonical: normalizedSignal.canonical,
+            raw_signal: signalPayload.signal || null
+          });
+        }
+
+        if (!["BUY", "SELL"].includes(side)) {
+          return block(env, symbol, side, "signal-engine", "invalid_signal_side", { signal: signalPayload.raw || signal });
+        }
+
+        let entry = toNullableNumber(signal.entry);
+        let sl = toNullableNumber(signal.sl);
+        let tp = toNullableNumber(signal.tp);
+        let plannerPayload = null;
+
+        if (![entry, sl, tp].every(Number.isFinite) || entry <= 0 || sl <= 0 || tp <= 0) {
+          plannerPayload = await fetchPreparedPlan(env, symbol, signal);
+
+          if (plannerPayload?.ok && Number.isFinite(toNullableNumber(plannerPayload.entry)) && Number.isFinite(toNullableNumber(plannerPayload.sl)) && Number.isFinite(toNullableNumber(plannerPayload.tp))) {
+            entry = toNullableNumber(plannerPayload.entry);
+            sl = toNullableNumber(plannerPayload.sl);
+            tp = toNullableNumber(plannerPayload.tp);
+          } else if (plannerPayload?.ok && plannerPayload?.execute === false) {
+            return block(env, symbol, side, "position-engine", plannerPayload.reason || "missing_execution_plan", plannerPayload.details || plannerPayload);
+          } else if (plannerPayload?.error === "missing_POSITION_ENGINE_binding") {
+            return block(env, symbol, side, "position-engine", "missing_execution_plan", { note: "POSITION_ENGINE binding missing", signal });
+          } else {
+            return block(env, symbol, side, "position-engine", plannerPayload?.reason || plannerPayload?.error || "missing_execution_plan", plannerPayload?.details || plannerPayload || { signal });
+          }
+        }
+
+        const rr = calcRR(entry, sl, tp);
+        const stopDistance = Math.abs(entry - sl);
+        const tpDistance = Math.abs(tp - entry);
+        const warnings = [];
+        const softGuards = [];
+        let adjustedConfidence = Number.isFinite(confidence) ? confidence : null;
+        const setupName = String(signal.setup_type || signal.type || "").toUpperCase().trim();
+
+        if (!Number.isFinite(confidence) || confidence < getMinConfidence(env)) {
+          return block(env, symbol, side, "base-signal", "low_confidence", {
+            confidence: adjustedConfidence ?? confidence,
+            min_confidence: getMinConfidence(env),
+          min_confidence_by_symbol: { XAUUSD: getMinConfidenceForSymbol(env, "XAUUSD"), XAGUSD: getMinConfidenceForSymbol(env, "XAGUSD") },
+            rr
+          });
+        }
+
+        if (!Number.isFinite(rr) || rr < getMinRR(env)) {
+          return block(env, symbol, side, "base-signal", "rr_too_small", {
+            rr,
+            min_rr: getMinRR(env),
+            stopDistance,
+            tpDistance
+          });
+        }
+
+        if (!Number.isFinite(stopDistance) || stopDistance <= 0 || !Number.isFinite(tpDistance) || tpDistance <= 0) {
+          return block(env, symbol, side, "base-signal", "invalid_risk_geometry", { entry, sl, tp });
+        }
+
+        if (env.DB) {
+          const duplicate = await checkDuplicateCooldown(env, {
+            symbol,
+            side,
+            setup: setupName || null,
+            entry,
+            sl,
+            tp
+          });
+          if (duplicate.blocked) {
+            return block(env, symbol, side, duplicate.stage, duplicate.reason, duplicate.details, confidence);
+          }
+        } else {
+          warnings.push("db_not_connected_duplicate_checks_skipped");
+        }
+
+        const intelligence = await fetchIntelligence(env, symbol);
+        if (intelligence.ok) {
+          const intelBlock = evaluateIntelligenceHardBlock(intelligence, symbol, side);
+          if (intelBlock.blocked) {
+            return block(env, symbol, side, "intelligence", intelBlock.reason, intelBlock.details, confidence);
+          }
+          const intelSoft = evaluateIntelligenceSoftGuards(intelligence, symbol, side);
+          softGuards.push(...intelSoft);
+        } else if (intelligence.error) {
+          warnings.push(intelligence.error);
+        }
+
+        const brain = await fetchBrain(env, symbol, signal);
+        if (brain.ok) {
+          const brainDecision = normalizeBrainDecision(brain);
+          const brainSoft = getBrainSoftGuard(brainDecision, brain);
+          if (brainSoft) softGuards.push(brainSoft);
+
+          if (shouldHardBlockBrain(env, brainDecision, brain)) {
+            return block(env, symbol, side, "brain", brain.reason || "brain_reject", {
+              confidence: toNullableNumber(brain.confidence),
+              quality: brain.quality || null,
+              brainDecision
+            }, confidence);
+          }
+        } else if (brain.error) {
+          warnings.push(brain.error);
+        }
+
+        const regime = await fetchRegime(env, symbol);
+        const regimeState = String(regime?.regime || "").toUpperCase();
+        if (regime.ok && regimeState === "RANGE") {
+          const shouldHardBlockRange = setupName === "TREND_PULLBACK" || setupName === "BREAKOUT_CONTINUATION";
+          if (shouldHardBlockRange) {
+            return block(env, symbol, side, "regime", "range_blocks_trend_breakout_setup", {
+              regime: regime.regime,
+              setup: setupName,
+              momentum: toNullableNumber(regime.momentum),
+              volatility: toNullableNumber(regime.volatility),
+              regime_confidence: toNullableNumber(regime.regime_confidence)
+            }, confidence);
+          }
+
+          softGuards.push({
+            stage: "regime",
+            reason: "range_market_soft",
+            penalty: 2,
+            details: {
+              regime: regime.regime,
+              setup: setupName,
+              momentum: toNullableNumber(regime.momentum),
+              volatility: toNullableNumber(regime.volatility),
+              regime_confidence: toNullableNumber(regime.regime_confidence)
+            }
+          });
+        } else if (!regime.ok && regime.error) {
+          warnings.push(regime.error);
+        }
+
+        const volatility = await fetchVolatility(env, symbol);
+        const volState = String(volatility?.state || volatility?.volatility_state || volatility?.volatility || "").toUpperCase();
+        if (volatility.ok && volState === "LOW") {
+          softGuards.push({
+            stage: "volatility",
+            reason: "low_volatility_soft",
+            penalty: 2,
+            details: {
+              volatility: volState,
+              avg_range: toNullableNumber(volatility?.avg_range || volatility?.details?.avg_range_20 || volatility?.details?.avg_range),
+              atr_pct: toNullableNumber(volatility?.details?.atr_pct)
+            }
+          });
+        } else if (!volatility.ok && volatility.error) {
+          warnings.push(volatility.error);
+        }
+
+        const macro = await fetchMacro(env, symbol);
+        if (macro.ok) {
+          const macroBlock = evaluateMacroConflict(env, symbol, side, macro.bias, macro.score);
+          if (macroBlock.blocked) {
+            softGuards.push({
+              stage: "macro",
+              reason: `${macroBlock.reason}_soft`,
+              penalty: 2,
+              details: {
+                macro_bias: macro.bias || null,
+                macro_score: toNullableNumber(macro.score),
+                apply_to_symbol: macroBlock.apply_to_symbol
+              }
+            });
+          }
+        } else if (macro.error) {
+          warnings.push(macro.error);
+        }
+
+        const liquidity = await fetchLiquidity(env, symbol);
+        if (liquidity.ok) {
+          const latest = liquidity.latestEvent;
+          if (latest?.type === "STOP_HUNT_HIGH" && side === "BUY") {
+            softGuards.push({
+              stage: "liquidity",
+              reason: "liquidity_stop_hunt_high_conflict_soft",
+              penalty: 2,
+              details: latest
+            });
+          }
+          if (latest?.type === "STOP_HUNT_LOW" && side === "SELL") {
+            softGuards.push({
+              stage: "liquidity",
+              reason: "liquidity_stop_hunt_low_conflict_soft",
+              penalty: 2,
+              details: latest
+            });
+          }
+          if (latest?.type === "LIQUIDITY_SWEEP_HIGH" && side === "BUY") {
+            softGuards.push({
+              stage: "liquidity",
+              reason: "liquidity_sweep_high_conflict_soft",
+              penalty: 2,
+              details: latest
+            });
+          }
+          if (latest?.type === "LIQUIDITY_SWEEP_LOW" && side === "SELL") {
+            softGuards.push({
+              stage: "liquidity",
+              reason: "liquidity_sweep_low_conflict_soft",
+              penalty: 2,
+              details: latest
+            });
+          }
+          if (latest?.type === "BREAKOUT_HIGH" && side === "SELL") {
+            softGuards.push({
+              stage: "liquidity",
+              reason: "breakout_high_conflict_soft",
+              penalty: 2,
+              details: latest
+            });
+          }
+          if (latest?.type === "BREAKOUT_LOW" && side === "BUY") {
+            softGuards.push({
+              stage: "liquidity",
+              reason: "breakout_low_conflict_soft",
+              penalty: 2,
+              details: latest
+            });
+          }
+        } else if (liquidity.error) {
+          warnings.push(liquidity.error);
+        }
+
+        const session = await fetchSession(env);
+        if (session.ok) {
+          const currentSession = String(session.session || "").toUpperCase();
+          const confRef = Number.isFinite(adjustedConfidence) ? adjustedConfidence : confidence;
+
+          if (currentSession === "ASIA" && side === "SELL" && confRef < 60) {
+            softGuards.push({
+              stage: "session",
+              reason: "asia_sell_low_confidence_soft",
+              penalty: 2,
+              details: { session: currentSession, utc_hour: session.utc_hour ?? null, confidence: confRef }
+            });
+          }
+          if (currentSession === "NEW_YORK" && side === "BUY" && confRef < 58) {
+            softGuards.push({
+              stage: "session",
+              reason: "newyork_buy_low_confidence_soft",
+              penalty: 2,
+              details: { session: currentSession, utc_hour: session.utc_hour ?? null, confidence: confRef }
+            });
+          }
+          if (currentSession === "NEW_YORK" && setupName === "REVERSAL_EXHAUSTION" && confRef < 62) {
+            softGuards.push({
+              stage: "session",
+              reason: "newyork_reversal_extra_caution_soft",
+              penalty: 1,
+              details: { session: currentSession, setup: setupName, utc_hour: session.utc_hour ?? null, confidence: confRef }
+            });
+          }
+        } else if (session.error) {
+          warnings.push(session.error);
+        }
+
+        if (softGuards.length) {
+          const penaltyCap = getSoftPenaltyCap(env);
+          let usedPenalty = 0;
+          const cappedSoftGuards = [];
+
+          for (const g of softGuards) {
+            const requestedPenalty = toFiniteNumber(g.penalty, 0);
+            const remainingCap = Math.max(0, round(penaltyCap - usedPenalty, 2));
+            const appliedPenalty = Math.min(requestedPenalty, remainingCap);
+
+            cappedSoftGuards.push({
+              ...g,
+              requested_penalty: requestedPenalty,
+              penalty: appliedPenalty,
+              capped: appliedPenalty < requestedPenalty
+            });
+
+            if (appliedPenalty > 0 && Number.isFinite(adjustedConfidence)) {
+              adjustedConfidence = Math.max(1, round(adjustedConfidence - appliedPenalty, 2));
+              usedPenalty = round(usedPenalty + appliedPenalty, 2);
+            }
+          }
+
+          softGuards.length = 0;
+          softGuards.push(...cappedSoftGuards.filter(g => g.penalty > 0));
+          warnings.push(...cappedSoftGuards.map(g => `${g.reason}:${g.penalty}${g.capped ? `(capped_from_${g.requested_penalty})` : ""}`));
+          warnings.push(`context_penalty_total:${round(usedPenalty, 2)}`);
+          if (usedPenalty >= penaltyCap) warnings.push(`soft_penalty_cap_reached:${penaltyCap}`);
+        }
+
+        const response = {
+          ok: true,
+          allowed: true,
+          stage: "guard",
+          symbol,
+          signal: {
+            signal_id: signal.signal_id || null,
+            symbol: signal.symbol || symbol || null,
+            setup_type: signal.setup_type || signal.type || null,
+            type: signal.type || signal.setup_type || null,
+            side,
+            confidence: adjustedConfidence ?? confidence,
+            entry,
+            sl,
+            tp,
+            sl_reference: toNullableNumber(signal.sl_reference) ?? sl,
+            tp_reference: toNullableNumber(signal.tp_reference) ?? tp,
+            setup_zone: {
+              reference_entry: toNullableNumber(signal?.setup_zone?.reference_entry) ?? entry,
+              atr: toNullableNumber(signal?.setup_zone?.atr)
+            },
+            entry_mode: signal.entry_mode || null,
+            tf: signalPayload.tf || signal.tf || null,
+            note: signal.note || null
+          },
+          brain: brain.ok ? {
+            decision: brain.decision || null,
+            reason: brain.reason || null,
+            confidence: toNullableNumber(brain.confidence),
+            quality: brain.quality || null
+          } : null,
+          intelligence: intelligence.ok ? { recommendations: intelligence.recommendations || [] } : null,
+          context: {
+            regime: regime.ok ? regime.regime || null : null,
+            volatility: volatility.ok ? (volatility.state || volatility.volatility_state || volatility.volatility || null) : null,
+            macro_bias: macro.ok ? macro.bias || null : null,
+            session: session.ok ? session.session || null : null,
+            liquidity_event: liquidity.ok ? liquidity.latestEvent?.type || null : null
+          },
+          soft_guard: softGuards,
+          context_penalty_total: softGuards.reduce((sum, g) => sum + toFiniteNumber(g.penalty, 0), 0),
+          warnings
+        };
+
+        await storeDecision(env, {
+          symbol,
+          side,
+          status: "ALLOWED",
+          reason: "allowed",
+          confidence: adjustedConfidence ?? confidence,
+          payload: response
+        });
+        await recordShadowLearningObservation(env, {
+          symbol,
+          side,
+          setup_type: setupName || null,
+          status: "ALLOWED",
+          reason: "allowed",
+          confidence_before: confidence,
+          confidence_after: adjustedConfidence ?? confidence,
+          session: session.ok ? session.session || null : null,
+          regime: regime.ok ? regime.regime || null : null,
+          volatility: volatility.ok ? (volatility.state || volatility.volatility_state || volatility.volatility || null) : null,
+          payload: response
+        });
+
+        return json(response);
+      }
+
+      return json({
+        ok: true,
+        worker: "bex-execution-guard-v2",
+        endpoints: ["/health", "/check?symbol=XAUUSD", "/check?symbol=XAGUSD", "/prepare?symbol=XAUUSD", "/recent", "/stats?limit=100", "/shadow/recent", "/shadow/stats", "/xag/debug"]
+      });
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+};
+
+async function block(env, symbol, side, stage, reason, details = null, confidence = null) {
+  const response = { ok: true, allowed: false, symbol, side: side || null, stage, reason, details: details || null };
+  await storeDecision(env, { symbol, side, status: "BLOCKED", reason, confidence, payload: response });
+  await recordShadowLearningObservation(env, {
+    symbol,
+    side,
+    setup_type: details?.setup || details?.signal?.setup_type || null,
+    status: "BLOCKED",
+    reason,
+    confidence_before: confidence,
+    confidence_after: confidence,
+    session: details?.session || null,
+    regime: details?.regime || null,
+    volatility: details?.volatility || null,
+    payload: response
+  });
+  return json(response);
+}
+
+async function checkDuplicateCooldown(env, ctx) {
+  const now = Date.now();
+  const cooldownMinutes = getCooldownMinutes(env);
+  const duplicateLookbackMinutes = getDuplicateLookbackMinutes(env);
+  if (cooldownMinutes <= 0 && duplicateLookbackMinutes <= 0) {
+    return { blocked: false, details: { cooldown_disabled: true } };
+  }
+  const cooldownCutoff = now - cooldownMinutes * 60000;
+  const duplicateCutoff = now - duplicateLookbackMinutes * 60000;
+  const symbol = String(ctx?.symbol || "").toUpperCase();
+  const side = String(ctx?.side || "").toUpperCase();
+  const setup = String(ctx?.setup || "").toUpperCase() || null;
+  const entry = toNullableNumber(ctx?.entry);
+  const sl = toNullableNumber(ctx?.sl);
+  const tp = toNullableNumber(ctx?.tp);
+  const candidateFingerprint = buildSignalFingerprint(symbol, side, setup, entry, sl, tp);
+
+  const recentAllowedRows = await env.DB.prepare(`
+    SELECT symbol, side, status, reason, confidence, payload, created_at
+    FROM guard_decisions
+    WHERE symbol = ?
+      AND side = ?
+      AND status = 'ALLOWED'
+      AND created_at >= ?
+    ORDER BY created_at DESC
+    LIMIT 5
+  `).bind(symbol, side, cooldownCutoff).all();
+
+  const recentAllowed = Array.isArray(recentAllowedRows?.results) ? recentAllowedRows.results : [];
+  for (const row of recentAllowed) {
+    const payload = await safeParseJson(row?.payload);
+    const priorSignal = payload?.signal || {};
+    const priorSetup = String(priorSignal?.type || "").toUpperCase() || null;
+    const priorFingerprint = buildSignalFingerprint(
+      symbol,
+      side,
+      priorSetup,
+      toNullableNumber(priorSignal?.entry),
+      toNullableNumber(priorSignal?.sl),
+      toNullableNumber(priorSignal?.tp)
+    );
+
+    if (setup && priorSetup && setup !== priorSetup) continue;
+    if (candidateFingerprint && priorFingerprint && candidateFingerprint !== priorFingerprint) continue;
+
+    return {
+      blocked: true,
+      stage: "cooldown",
+      reason: setup ? "setup_cooldown_active" : "symbol_cooldown_active",
+      details: {
+        symbol: row.symbol,
+        side: row.side,
+        confidence: row.confidence,
+        created_at: row.created_at,
+        previous_setup: priorSetup,
+        previous_fingerprint: priorFingerprint
+      }
+    };
+  }
+
+  let recentDuplicate;
+  if (setup) {
+    recentDuplicate = await env.DB.prepare(`
+      SELECT id, symbol, signal, signal_type, price, sl, tp, ts, confidence, timeframe
+      FROM signals
+      WHERE symbol = ?
+        AND signal = ?
+        AND signal_type = ?
+        AND ts >= ?
+      ORDER BY ts DESC
+      LIMIT 5
+    `).bind(symbol, side, setup, duplicateCutoff).all();
+  } else {
+    recentDuplicate = await env.DB.prepare(`
+      SELECT id, symbol, signal, signal_type, price, sl, tp, ts, confidence, timeframe
+      FROM signals
+      WHERE symbol = ?
+        AND signal = ?
+        AND ts >= ?
+      ORDER BY ts DESC
+      LIMIT 5
+    `).bind(symbol, side, duplicateCutoff).all();
+  }
+
+  const recentSignals = Array.isArray(recentDuplicate?.results) ? recentDuplicate.results : [];
+  for (const row of recentSignals) {
+    const priorFingerprint = buildSignalFingerprint(
+      symbol,
+      side,
+      String(row.signal_type || "").toUpperCase() || null,
+      toNullableNumber(row.price),
+      toNullableNumber(row.sl),
+      toNullableNumber(row.tp)
+    );
+
+    if (candidateFingerprint && priorFingerprint && candidateFingerprint !== priorFingerprint) continue;
+
+    return {
+      blocked: true,
+      stage: "duplicate",
+      reason: setup ? "recent_same_setup_signal_exists" : "recent_same_side_signal_exists",
+      details: {
+        id: row.id,
+        symbol: row.symbol,
+        signal: row.signal,
+        signal_type: row.signal_type || null,
+        price: row.price,
+        sl: row.sl,
+        tp: row.tp,
+        ts: row.ts,
+        confidence: row.confidence,
+        timeframe: row.timeframe || null,
+        fingerprint: priorFingerprint
+      }
+    };
+  }
+
+  return { blocked: false };
+}
+
+async function ensureTables(env) {
+  await env.DB.batch([
+    env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS guard_decisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        side TEXT,
+        status TEXT NOT NULL,
+        reason TEXT,
+        confidence REAL,
+        payload TEXT,
+        created_at INTEGER NOT NULL
+      )
+    `),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_guard_decisions_symbol_time ON guard_decisions(symbol, created_at DESC)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_guard_decisions_status_time ON guard_decisions(status, created_at DESC)`),
+    env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS shadow_learning_observations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        side TEXT,
+        setup_type TEXT,
+        session TEXT,
+        regime TEXT,
+        volatility TEXT,
+        status TEXT NOT NULL,
+        reason TEXT,
+        confidence_before REAL,
+        confidence_after REAL,
+        minutes_since_same_symbol REAL,
+        minutes_since_same_side REAL,
+        previous_same_symbol_status TEXT,
+        previous_same_side_status TEXT,
+        payload TEXT,
+        created_at INTEGER NOT NULL
+      )
+    `),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_shadow_learning_symbol_time ON shadow_learning_observations(symbol, created_at DESC)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_shadow_learning_status_time ON shadow_learning_observations(status, created_at DESC)`)
+  ]);
+}
+
+async function storeDecision(env, row) {
+  if (!env.DB) return;
+  await ensureTables(env);
+
+  await env.DB.prepare(`
+    INSERT INTO guard_decisions (symbol, side, status, reason, confidence, payload, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    row.symbol || null,
+    row.side || null,
+    row.status || "UNKNOWN",
+    row.reason || null,
+    toNullableNumber(row.confidence),
+    row.payload ? JSON.stringify(row.payload) : null,
+    Date.now()
+  ).run();
+}
+
+function getMinConfidence(env) {
+  return clampInt(env.GUARD_MIN_CONFIDENCE, DEFAULT_MIN_CONFIDENCE, 1, 100);
+}
+function getMinConfidenceForSymbol(env, symbol) {
+  const s = normalizeSymbol(symbol);
+  if (s === "XAGUSD") return clampInt(env.XAG_GUARD_MIN_CONFIDENCE, DEFAULT_XAG_MIN_CONFIDENCE, 1, 100);
+  return getMinConfidence(env);
+}
+function getMinRR(env) {
+  const n = Number(env.GUARD_MIN_RR);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_MIN_RR;
+}
+function getCooldownMinutes(env) {
+  return clampInt(env.GUARD_COOLDOWN_MINUTES, DEFAULT_COOLDOWN_MINUTES, 0, 1440);
+}
+function getDuplicateLookbackMinutes(env) {
+  return clampInt(env.GUARD_DUP_LOOKBACK_MINUTES, DEFAULT_DUP_LOOKBACK_MINUTES, 0, 1440);
+}
+function shouldApplyGoldMacroToSilver(env) {
+  const raw = String(env.GUARD_APPLY_GOLD_MACRO_TO_SILVER || "false").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+function getSoftPenaltyCap(env) {
+  const raw = Number(env.GUARD_SOFT_PENALTY_CAP);
+  if (Number.isFinite(raw) && raw >= 0) return round(raw, 2);
+  return 5;
+}
+
+function calcRR(entry, sl, tp) {
+  const risk = Math.abs(entry - sl);
+  const reward = Math.abs(tp - entry);
+  if (!Number.isFinite(risk) || risk <= 0 || !Number.isFinite(reward) || reward <= 0) return null;
+  return reward / risk;
+}
+
+function normalizeSymbol(symbol) {
+  const s = String(symbol || "").trim().toUpperCase();
+  if (s === "XAU") return "XAUUSD";
+  if (s === "XAG") return "XAGUSD";
+  return s;
+}
+
+function evaluateMacroConflict(env, symbol, side, bias, score) {
+  const normalizedBias = String(bias || "").toUpperCase();
+  const applyToSilver = shouldApplyGoldMacroToSilver(env);
+  if (!["BUY", "SELL"].includes(side)) return { blocked: false };
+
+  const appliesToSymbol = symbol === "XAUUSD" || symbol === "XAUCAD" || (applyToSilver && (symbol === "XAGUSD" || symbol === "XAGCAD"));
+  if (!appliesToSymbol) return { blocked: false };
+
+  if (normalizedBias === "BULLISH_GOLD" && side === "SELL") return { blocked: true, reason: "macro_conflict_bullish_gold", apply_to_symbol: symbol };
+  if (normalizedBias === "BEARISH_GOLD" && side === "BUY") return { blocked: true, reason: "macro_conflict_bearish_gold", apply_to_symbol: symbol };
+  if (normalizedBias === "BULLISH_SILVER" && (symbol === "XAGUSD" || symbol === "XAGCAD") && side === "SELL") return { blocked: true, reason: "macro_conflict_bullish_silver", apply_to_symbol: symbol };
+  if (normalizedBias === "BEARISH_SILVER" && (symbol === "XAGUSD" || symbol === "XAGCAD") && side === "BUY") return { blocked: true, reason: "macro_conflict_bearish_silver", apply_to_symbol: symbol };
+  return { blocked: false, score: toNullableNumber(score) };
+}
+
+async function fetchSignal(env, symbol) {
+  if (!env.SIGNAL_ENGINE || typeof env.SIGNAL_ENGINE.fetch !== "function") {
+    return { ok: false, error: "missing_SIGNAL_ENGINE_binding" };
+  }
+
+  const res = await env.SIGNAL_ENGINE.fetch(`https://internal/run?symbol=${encodeURIComponent(symbol)}`, {
+    method: "GET",
+    headers: { accept: "application/json" }
+  });
+
+  const text = await res.text();
+  if (!res.ok) return { ok: false, error: `signal_engine_failed: ${res.status} - ${text}` };
+
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return { ok: false, error: "signal_engine_invalid_json" };
+  }
+
+  const first = Array.isArray(data?.results) ? data.results[0] : null;
+  if (!first || typeof first !== "object") return { ok: true, signal: null, note: "no_signal_result_object" };
+
+  const sig = first.signal || null;
+  const status = String(sig?.status || first?.debug?.status || "").toUpperCase();
+  const actionable = sig?.actionable;
+  const debug = first?.debug || {};
+  const selectedSetup = String(debug.selected_setup || "").toUpperCase();
+  const debugSide = String(debug.selected_side || sig?.side || "").toUpperCase();
+  const finalScore = toNullableNumber(debug.final_score);
+  const routedScore = toNullableNumber(debug.routed_score);
+  const routeState = String(debug.route_state || "").toUpperCase();
+  const mtfStatus = String(debug?.mtf?.mtf_status || "").toUpperCase();
+
+  if ((!sig || actionable === false || status === "BLOCKED") &&
+      first?.note && String(first.note).startsWith("Blocked setup:") &&
+      ["TREND_PULLBACK", "BREAKOUT_CONTINUATION"].includes(selectedSetup) &&
+      ["BUY", "SELL"].includes(debugSide) &&
+      (Number.isFinite(finalScore) ? finalScore >= 80 : Number.isFinite(routedScore) && routedScore >= 80) &&
+      routeState === "ALLOWED" &&
+      ["CONFIRMED", "REJECTED_SOFT"].includes(mtfStatus) &&
+      Number.isFinite(toNullableNumber(sig?.entry)) && Number.isFinite(toNullableNumber(sig?.sl)) && Number.isFinite(toNullableNumber(sig?.tp))) {
+    return {
+      ok: true,
+      symbol: first.symbol || symbol,
+      tf: first.tf || null,
+      signal: {
+        ...sig,
+        side: debugSide,
+        confidence: toNullableNumber(sig?.confidence) ?? finalScore ?? routedScore ?? 60,
+        actionable: true,
+        status: "READY_SOFT"
+      },
+      note: `${first.note} softened_by_guard_fetch`,
+      raw: first
+    };
+  }
+
+  const setupOnlyCandidate = first?.top_candidate || (Array.isArray(first?.setup_candidates) ? first.setup_candidates[0] : null);
+  const setupOnlyMode = String(first?.mode || data?.mode || "").toLowerCase() === "setup-only";
+
+  if ((!sig || status === "BLOCKED" || actionable === false) && setupOnlyMode && setupOnlyCandidate && ["BUY", "SELL"].includes(String(setupOnlyCandidate.side || "").toUpperCase())) {
+    return {
+      ok: true,
+      symbol: first.symbol || symbol,
+      tf: first.tf || null,
+      signal: {
+        signal_id: setupOnlyCandidate.signal_id || first.signal_id || null,
+        symbol: setupOnlyCandidate.symbol || first.symbol || symbol,
+        tf: setupOnlyCandidate.timeframe || first.tf || null,
+        timeframe: setupOnlyCandidate.timeframe || first.tf || null,
+        side: String(setupOnlyCandidate.side || "").toUpperCase(),
+        setup_type: setupOnlyCandidate.setup_type || null,
+        type: setupOnlyCandidate.setup_type || null,
+        confidence: toNullableNumber(setupOnlyCandidate.setup_score) ?? toNullableNumber(first?.debug?.final_score) ?? 60,
+        entry: toNullableNumber(setupOnlyCandidate.entry) ?? null,
+        sl: toNullableNumber(setupOnlyCandidate.sl) ?? null,
+        tp: toNullableNumber(setupOnlyCandidate.tp) ?? null,
+        actionable: true,
+        status: "SETUP_ONLY_CANDIDATE",
+        setup_candidate: setupOnlyCandidate
+      },
+      note: first.note || "setup_only_candidate_forwarded_to_planner",
+      raw: first
+    };
+  }
+
+  if (!sig || status === "BLOCKED" || actionable === false) {
+    return {
+      ok: true,
+      symbol: first.symbol || symbol,
+      tf: first.tf || null,
+      signal: null,
+      note: first.note || sig?.note || "no_valid_setup",
+      raw: first
+    };
+  }
+
+  return { ok: true, symbol: first.symbol || symbol, tf: first.tf || null, signal: sig, note: first.note || null, raw: first };
+}
+
+
+
+function unwrapPlannerSignalCandidate(signal) {
+  const direct = signal?.setup_candidate && typeof signal.setup_candidate === "object" ? signal.setup_candidate : signal;
+  if (!direct || typeof direct !== "object") return signal;
+  const candidate = { ...direct };
+  if ((!candidate.setup_zone || typeof candidate.setup_zone !== "object") && signal?.setup_zone && typeof signal.setup_zone === "object") {
+    candidate.setup_zone = { ...signal.setup_zone };
+  }
+  if ((!candidate.setup_zone || typeof candidate.setup_zone !== "object") && Number.isFinite(toNullableNumber(candidate.reference_entry))) {
+    candidate.setup_zone = {
+      reference_entry: toNullableNumber(candidate.reference_entry),
+      atr: toNullableNumber(candidate.atr)
+    };
+  }
+  if (!candidate.symbol && signal?.symbol) candidate.symbol = signal.symbol;
+  if (!candidate.side && signal?.side) candidate.side = signal.side;
+  if (!candidate.signal_id && signal?.signal_id) candidate.signal_id = signal.signal_id;
+  if (!candidate.setup_type && signal?.type) candidate.setup_type = signal.type;
+  return candidate;
+}
+
+async function fetchPreparedPlan(env, symbol, signal = null) {
+  if (!env.POSITION_ENGINE || typeof env.POSITION_ENGINE.fetch !== "function") {
+    return { ok: false, error: "missing_POSITION_ENGINE_binding", status: 500 };
+  }
+
+  try {
+    let requestInit;
+
+    if (signal && typeof signal === "object") {
+      const normalized = BEXCanonicalSignal.normalizeIncomingSignal(unwrapPlannerSignalCandidate(signal));
+      if (!normalized.ok) {
+        return {
+          ok: false,
+          error: "invalid_canonical_signal",
+          reason: "invalid_canonical_signal",
+          details: {
+            errors: normalized.errors,
+            canonical: normalized.canonical
+          },
+          status: 422
+        };
+      }
+
+      requestInit = {
+        method: "POST",
+        headers: { accept: "application/json", "content-type": "application/json" },
+        body: JSON.stringify({ signal: normalized.canonical })
+      };
+    } else {
+      requestInit = {
+        method: "GET",
+        headers: { accept: "application/json" }
+      };
+    }
+
+    const res = await env.POSITION_ENGINE.fetch(`https://internal/prepare?symbol=${encodeURIComponent(symbol)}`, requestInit);
+
+    const text = await res.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return { ok: false, error: "position_engine_invalid_json", raw: text, status: 500 };
+    }
+
+    if (!res.ok && !data) {
+      return { ok: false, error: `position_engine_failed:${res.status}`, status: res.status || 500 };
+    }
+
+    return { ...data, status: res.status || 200 };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err), status: 500 };
+  }
+}
+
+async function fetchBrain(env, symbol, signal) {
+  if (!env.BRAIN || typeof env.BRAIN.fetch !== "function") return { ok: false, error: "brain_binding_missing_optional" };
+  try {
+    const setup = String(signal?.type || "").toUpperCase();
+    const side = String(signal?.side || "").toUpperCase();
+    const baseScore = Number(signal?.confidence || 0);
+    const qs = new URLSearchParams({
+      symbol: String(symbol || "").toUpperCase(),
+      setup,
+      selected_setup: setup,
+      side,
+      base_score: String(Number.isFinite(baseScore) ? baseScore : 0),
+      final_score: String(Number.isFinite(baseScore) ? baseScore : 0)
+    });
+
+    const res = await env.BRAIN.fetch(`https://internal/run?${qs.toString()}`, { method: "GET", headers: { accept: "application/json" } });
+    const text = await res.text();
+    if (!res.ok) return { ok: false, error: `brain_failed: ${res.status} - ${text}` };
+    return JSON.parse(text);
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+async function fetchRegime(env, symbol) {
+  return fetchOptionalWorker(env.REGIME, `https://internal/run?symbol=${encodeURIComponent(symbol)}`, "regime");
+}
+async function fetchVolatility(env, symbol) {
+  return fetchOptionalWorker(env.VOLATILITY, `https://internal/run?symbol=${encodeURIComponent(symbol)}`, "volatility");
+}
+
+async function fetchSession(env) {
+  if (!env.SESSION || typeof env.SESSION.fetch !== "function") return { ok: false, error: "missing_SESSION_binding_optional" };
+
+  const candidates = ["https://internal/current", "https://internal/run", "https://internal/", "https://internal/health"];
+  for (const candidate of candidates) {
+    try {
+      const res = await env.SESSION.fetch(candidate, { method: "GET", headers: { accept: "application/json" } });
+      const text = await res.text();
+      if (!res.ok) continue;
+      let data;
+      try { data = JSON.parse(text); } catch { continue; }
+      if (data && typeof data === "object" && (data.session || data.utc_hour !== undefined)) {
+        return { ok: true, session: data.session || null, utc_hour: data.utc_hour ?? null, timestamp: data.timestamp ?? null, source: candidate.replace("https://internal", "") || "/" };
+      }
+    } catch {}
+  }
+  return { ok: false, error: "session_endpoint_unavailable_or_invalid" };
+}
+
+async function fetchMacro(env, symbol) {
+  if (!env.MACRO || typeof env.MACRO.fetch !== "function") return { ok: false, error: "missing_MACRO_binding_optional" };
+  try {
+    const res = await env.MACRO.fetch(`https://internal/run?symbol=${encodeURIComponent(symbol)}`, { method: "GET", headers: { accept: "application/json" } });
+    const text = await res.text();
+    if (!res.ok) return { ok: false, error: `macro_failed: ${res.status} - ${text}` };
+    const data = JSON.parse(text);
+    return {
+      ok: true,
+      bias: data?.bias || data?.macro_bias || null,
+      score: data?.score ?? data?.confidence ?? null,
+      confidence: data?.confidence ?? null,
+      notes: Array.isArray(data?.notes) ? data.notes : [],
+      details: data?.details || null
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+async function fetchLiquidity(env, symbol) {
+  if (!env.LIQUIDITY || typeof env.LIQUIDITY.fetch !== "function") return { ok: false, error: "missing_LIQUIDITY_binding_optional" };
+  try {
+    await env.LIQUIDITY.fetch(`https://internal/run?symbol=${encodeURIComponent(symbol)}`, { method: "GET", headers: { accept: "application/json" } });
+    const latestRes = await env.LIQUIDITY.fetch(`https://internal/latest?symbol=${encodeURIComponent(symbol)}`, { method: "GET", headers: { accept: "application/json" } });
+    const text = await latestRes.text();
+    if (!latestRes.ok) return { ok: false, error: `liquidity_latest_failed: ${latestRes.status} - ${text}` };
+    const data = JSON.parse(text);
+    const events = Array.isArray(data?.events) ? data.events : [];
+    const latestEvent = events[0] || data?.latestEvent || null;
+    return {
+      ok: true,
+      latestEvent: latestEvent ? {
+        symbol: latestEvent.symbol || symbol,
+        type: latestEvent.type || null,
+        price: toNullableNumber(latestEvent.price),
+        strength: toNullableNumber(latestEvent.strength),
+        created_at: latestEvent.created_at ?? null
+      } : null
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+async function fetchIntelligence(env, symbol) {
+  if (!env.INTELLIGENCE || typeof env.INTELLIGENCE.fetch !== "function") {
+    return { ok: false, error: "missing_INTELLIGENCE_binding_optional" };
+  }
+
+  try {
+    const res = await env.INTELLIGENCE.fetch(`https://internal/recommendations?days=30&symbol=${encodeURIComponent(symbol)}`, {
+      method: "GET",
+      headers: { accept: "application/json" }
+    });
+    const text = await res.text();
+    if (!res.ok) return { ok: false, error: `intelligence_failed: ${res.status} - ${text}` };
+
+    const data = JSON.parse(text);
+    return {
+      ok: true,
+      recommendations: Array.isArray(data?.recommendations) ? data.recommendations : [],
+      days: data?.days ?? null,
+      symbol: data?.symbol ?? symbol
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+function evaluateIntelligenceHardBlock(intel, symbol, side) {
+  const recs = Array.isArray(intel?.recommendations) ? intel.recommendations : [];
+  for (const rec of recs) {
+    const type = String(rec?.type || "").toLowerCase();
+    const value = String(rec?.value || "").toUpperCase();
+
+    if (type === "reduce_symbol" && value === symbol) {
+      return {
+        blocked: true,
+        reason: "intelligence_reduce_symbol",
+        details: { recommendation: rec }
+      };
+    }
+
+    if (type === "avoid_side" && value === side) {
+      return {
+        blocked: true,
+        reason: "intelligence_avoid_side",
+        details: { recommendation: rec }
+      };
+    }
+  }
+  return { blocked: false };
+}
+
+function evaluateIntelligenceSoftGuards(intel, symbol, side) {
+  const recs = Array.isArray(intel?.recommendations) ? intel.recommendations : [];
+  const out = [];
+  const currentHourBucketUtc = makeCurrentHourBucketUTC();
+
+  for (const rec of recs) {
+    const type = String(rec?.type || "").toLowerCase();
+    const value = String(rec?.value || "").toUpperCase();
+
+    if (type === "focus_symbol" && value && value !== symbol) {
+      out.push({
+        stage: "intelligence",
+        reason: "intelligence_focus_other_symbol_soft",
+        penalty: 2,
+        details: { recommendation: rec, current_symbol: symbol }
+      });
+    }
+
+    if (type === "side_bias" && value && value !== side) {
+      out.push({
+        stage: "intelligence",
+        reason: "intelligence_side_bias_conflict_soft",
+        penalty: 2,
+        details: { recommendation: rec, current_side: side }
+      });
+    }
+
+    if (type === "avoid_hour" && value && value === currentHourBucketUtc) {
+      out.push({
+        stage: "intelligence",
+        reason: "intelligence_avoid_hour_soft",
+        penalty: 2,
+        details: { recommendation: rec, current_hour_bucket_utc: currentHourBucketUtc }
+      });
+    }
+  }
+  return out;
+}
+
+function makeCurrentHourBucketUTC(now = new Date()) {
+  const hour = now.getUTCHours();
+  const next = (hour + 1) % 24;
+  return `${pad2(hour)}:00-${pad2(next)}:00 UTC`;
+}
+
+function normalizeBrainDecision(brain) {
+  const raw = brain?.decision ?? brain?.brain_action ?? brain?.action ?? brain?.status ?? null;
+  return String(raw || "").toUpperCase();
+}
+
+function getBrainSoftGuard(decision, brain) {
+  if (!decision || decision === "ACCEPT" || decision === "PASS" || decision === "ALLOW") return null;
+  if (decision === "FLAG_HARD_CONFLICT") {
+    return {
+      stage: "brain",
+      reason: "brain_hard_conflict_soft",
+      penalty: 2,
+      details: {
+        brainDecision: decision,
+        confidence: toNullableNumber(brain?.confidence),
+        quality: brain?.quality || null,
+        conflicts: Array.isArray(brain?.brain_conflicts) ? brain.brain_conflicts : null
+      }
+    };
+  }
+  return {
+    stage: "brain",
+    reason: "brain_reject_soft",
+    penalty: 3,
+    details: {
+      brainDecision: decision,
+      confidence: toNullableNumber(brain?.confidence),
+      quality: brain?.quality || null,
+      conflicts: Array.isArray(brain?.brain_conflicts) ? brain.brain_conflicts : null
+    }
+  };
+}
+
+function shouldHardBlockBrain(env, decision, brain) {
+  if (!decision) return false;
+  const hardMode = String(env.BRAIN_HARD_REJECT || "0") === "1";
+  if (!hardMode) return false;
+  const finalRejectEnabled = brain?.final_reject_enabled === true || String(brain?.final_reject_enabled || "").toLowerCase() === "true";
+  if (!finalRejectEnabled) return false;
+  return ["REJECT", "REJECTED", "BLOCK", "DENY"].includes(decision);
+}
+
+async function fetchOptionalWorker(binding, url, name) {
+  if (!binding || typeof binding.fetch !== "function") return { ok: false, error: `missing_${name.toUpperCase()}_binding_optional` };
+  try {
+    const res = await binding.fetch(url, { method: "GET", headers: { accept: "application/json" } });
+    const text = await res.text();
+    if (!res.ok) return { ok: false, error: `${name}_failed: ${res.status} - ${text}` };
+    return JSON.parse(text);
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+function clampInt(v, fallback, min, max) {
+  const n = parseInt(v, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+function toFiniteNumber(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+function toNullableNumber(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+function round(n, d = 4) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return null;
+  const p = 10 ** d;
+  return Math.round(x * p) / p;
+}
+function corsHeaders() {
+  return {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET,POST,OPTIONS",
+    "access-control-allow-headers": "content-type,authorization"
+  };
+}
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...corsHeaders()
+    }
+  });
+}
+
+function emptyStats() {
+  return {
+    totals: { decisions: 0, allowed: 0, blocked: 0, block_rate_pct: 0, allow_rate_pct: 0 },
+    by_reason: {}, by_stage: {}, by_symbol: {}, blocked_by_reason: {}, blocked_by_stage: {}, allowed_by_symbol: {}, blocked_by_symbol: {},
+    recent_window: { first_created_at: null, last_created_at: null }
+  };
+}
+
+function buildDecisionStats(rows) {
+  const stats = emptyStats();
+  if (!Array.isArray(rows) || !rows.length) return stats;
+
+  let firstCreatedAt = null;
+  let lastCreatedAt = null;
+  for (const row of rows) {
+    const status = String(row?.status || "UNKNOWN").toUpperCase();
+    const symbol = normalizeSymbol(row?.symbol || "UNKNOWN");
+    const reason = String(row?.reason || "unknown");
+    const payload = safeParseJson(row?.payload);
+    const stage = String(payload?.stage || "unknown");
+    const createdAt = Number(row?.created_at);
+
+    bump(stats.by_reason, reason);
+    bump(stats.by_stage, stage);
+    bump(stats.by_symbol, symbol);
+    bump(status === "ALLOWED" ? stats.allowed_by_symbol : stats.blocked_by_symbol, symbol);
+
+    if (status === "ALLOWED") stats.totals.allowed += 1;
+    else if (status === "BLOCKED") {
+      stats.totals.blocked += 1;
+      bump(stats.blocked_by_reason, reason);
+      bump(stats.blocked_by_stage, stage);
+    }
+
+    if (Number.isFinite(createdAt)) {
+      if (firstCreatedAt === null || createdAt > firstCreatedAt) firstCreatedAt = createdAt;
+      if (lastCreatedAt === null || createdAt < lastCreatedAt) lastCreatedAt = createdAt;
+    }
+  }
+
+  stats.totals.decisions = rows.length;
+  stats.totals.block_rate_pct = rows.length ? round((stats.totals.blocked / rows.length) * 100, 2) : 0;
+  stats.totals.allow_rate_pct = rows.length ? round((stats.totals.allowed / rows.length) * 100, 2) : 0;
+  stats.recent_window.first_created_at = firstCreatedAt;
+  stats.recent_window.last_created_at = lastCreatedAt;
+  return stats;
+}
+
+function bump(map, key) {
+  const k = String(key || "unknown");
+  map[k] = (map[k] || 0) + 1;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+
+async function recordShadowLearningObservation(env, row) {
+  if (!env.DB) return;
+  await ensureTables(env);
+  const now = Date.now();
+
+  const prevSymbol = await env.DB.prepare(`
+    SELECT status, created_at
+    FROM shadow_learning_observations
+    WHERE symbol = ?
+    ORDER BY created_at DESC
+    LIMIT 1
+  `).bind(row.symbol || null).first();
+
+  const prevSide = await env.DB.prepare(`
+    SELECT status, created_at
+    FROM shadow_learning_observations
+    WHERE symbol = ? AND side = ?
+    ORDER BY created_at DESC
+    LIMIT 1
+  `).bind(row.symbol || null, row.side || null).first();
+
+  const minutesSinceSameSymbol = Number.isFinite(Number(prevSymbol?.created_at)) ? round((now - Number(prevSymbol.created_at)) / 60000, 2) : null;
+  const minutesSinceSameSide = Number.isFinite(Number(prevSide?.created_at)) ? round((now - Number(prevSide.created_at)) / 60000, 2) : null;
+
+  await env.DB.prepare(`
+    INSERT INTO shadow_learning_observations (
+      symbol, side, setup_type, session, regime, volatility, status, reason, confidence_before, confidence_after,
+      minutes_since_same_symbol, minutes_since_same_side, previous_same_symbol_status, previous_same_side_status, payload, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    row.symbol || null,
+    row.side || null,
+    row.setup_type || null,
+    row.session || null,
+    row.regime || null,
+    row.volatility || null,
+    row.status || "UNKNOWN",
+    row.reason || null,
+    toNullableNumber(row.confidence_before),
+    toNullableNumber(row.confidence_after),
+    toNullableNumber(minutesSinceSameSymbol),
+    toNullableNumber(minutesSinceSameSide),
+    prevSymbol?.status || null,
+    prevSide?.status || null,
+    row.payload ? JSON.stringify(row.payload) : null,
+    now
+  ).run();
+}
+
+function buildShadowLearningStats(rows) {
+  const stats = {
+    totals: { observations: 0, allowed: 0, blocked: 0 },
+    by_session: {},
+    by_reason: {},
+    by_symbol: {},
+    spacing_buckets_same_symbol: {},
+    spacing_buckets_same_side: {},
+    average_confidence_delta: null
+  };
+  if (!Array.isArray(rows) || !rows.length) return stats;
+
+  let confidenceDeltaSum = 0;
+  let confidenceDeltaCount = 0;
+  for (const row of rows) {
+    const status = String(row?.status || "UNKNOWN").toUpperCase();
+    const session = String(row?.session || "UNKNOWN").toUpperCase();
+    const symbol = normalizeSymbol(row?.symbol || "UNKNOWN");
+    const reason = String(row?.reason || "unknown");
+    bump(stats.by_session, session);
+    bump(stats.by_reason, reason);
+    bump(stats.by_symbol, symbol);
+    if (status === "ALLOWED") stats.totals.allowed += 1;
+    if (status === "BLOCKED") stats.totals.blocked += 1;
+    bump(stats.spacing_buckets_same_symbol, bucketizeMinutes(row?.minutes_since_same_symbol));
+    bump(stats.spacing_buckets_same_side, bucketizeMinutes(row?.minutes_since_same_side));
+
+    const before = Number(row?.confidence_before);
+    const after = Number(row?.confidence_after);
+    if (Number.isFinite(before) && Number.isFinite(after)) {
+      confidenceDeltaSum += (after - before);
+      confidenceDeltaCount += 1;
+    }
+  }
+  stats.totals.observations = rows.length;
+  stats.average_confidence_delta = confidenceDeltaCount ? round(confidenceDeltaSum / confidenceDeltaCount, 2) : null;
+  return stats;
+}
+
+function bucketizeMinutes(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "unknown";
+  if (n < 2) return "0-2m";
+  if (n < 5) return "2-5m";
+  if (n < 10) return "5-10m";
+  if (n < 20) return "10-20m";
+  if (n < 40) return "20-40m";
+  return "40m+";
+}

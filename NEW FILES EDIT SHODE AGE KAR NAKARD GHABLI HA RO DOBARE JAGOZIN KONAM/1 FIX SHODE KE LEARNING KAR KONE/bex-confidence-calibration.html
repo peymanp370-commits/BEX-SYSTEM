@@ -1,0 +1,471 @@
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    try {
+      if (!env.DB) throw new Error("Missing DB binding");
+      await ensureTables(env.DB);
+
+      if (request.method === "OPTIONS") {
+        return new Response(null, { headers: corsHeaders() });
+      }
+
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-confidence-calibration-v1",
+          mode: "shadow",
+          hard_blocking: false,
+          hasDB: !!env.DB,
+          endpoints: ["/health", "/learn", "/stats", "/rate"]
+        });
+      }
+
+      if (url.pathname === "/learn") {
+        const days = clampInt(url.searchParams.get("days"), 120, 1, 3650);
+        const since = Date.now() - days * 24 * 60 * 60 * 1000;
+        const symbol = normalizeText(url.searchParams.get("symbol"));
+
+        const sql = `
+          SELECT
+            UPPER(TRIM(COALESCE(symbol, 'UNKNOWN'))) AS symbol,
+            UPPER(TRIM(COALESCE(setup, 'UNKNOWN'))) AS setup_type,
+            UPPER(TRIM(COALESCE(regime, 'UNKNOWN'))) AS regime_key,
+            UPPER(TRIM(COALESCE(session, 'UNKNOWN'))) AS session_key,
+            CASE
+              WHEN COALESCE(confidence, -1) < 40 THEN '0-39'
+              WHEN COALESCE(confidence, -1) < 50 THEN '40-49'
+              WHEN COALESCE(confidence, -1) < 60 THEN '50-59'
+              WHEN COALESCE(confidence, -1) < 70 THEN '60-69'
+              WHEN COALESCE(confidence, -1) < 80 THEN '70-79'
+              WHEN COALESCE(confidence, -1) < 90 THEN '80-89'
+              ELSE '90-100'
+            END AS confidence_bucket,
+            COUNT(*) AS trades,
+            SUM(CASE WHEN UPPER(TRIM(COALESCE(final_trade_result, CASE WHEN pnl_net > 0 THEN 'WIN' WHEN pnl_net < 0 THEN 'LOSS' ELSE 'FLAT' END))) = 'WIN' THEN 1 ELSE 0 END) AS wins,
+            SUM(CASE WHEN UPPER(TRIM(COALESCE(final_trade_result, CASE WHEN pnl_net > 0 THEN 'WIN' WHEN pnl_net < 0 THEN 'LOSS' ELSE 'FLAT' END))) = 'LOSS' THEN 1 ELSE 0 END) AS losses,
+            SUM(CASE WHEN UPPER(TRIM(COALESCE(final_trade_result, CASE WHEN pnl_net > 0 THEN 'WIN' WHEN pnl_net < 0 THEN 'LOSS' ELSE 'FLAT' END))) = 'FLAT' THEN 1 ELSE 0 END) AS flats,
+            AVG(COALESCE(pnl_net, 0)) AS avg_pnl,
+            SUM(COALESCE(pnl_net, 0)) AS total_pnl
+          FROM mt5_trade_history
+          WHERE status = 'CLOSED'
+            AND close_time >= ?
+            AND confidence IS NOT NULL
+            ${symbol ? "AND UPPER(TRIM(symbol)) = ?" : ""}
+          GROUP BY symbol, setup_type, regime_key, session_key, confidence_bucket
+          ORDER BY symbol ASC, setup_type ASC, regime_key ASC, session_key ASC, confidence_bucket ASC
+        `;
+
+        const binds = symbol ? [since, symbol] : [since];
+        const rows = await env.DB.prepare(sql).bind(...binds).all();
+
+        const learned = [];
+        const now = Date.now();
+        for (const row of rows.results || []) {
+          const rec = buildCalibrationRecord(row, now);
+          learned.push(rec);
+          await upsertCalibration(env.DB, rec);
+        }
+
+        return json({ ok: true, days, symbol: symbol || null, count: learned.length, learned });
+      }
+
+      if (url.pathname === "/stats") {
+        const symbol = normalizeText(url.searchParams.get("symbol"));
+        const setupType = normalizeText(url.searchParams.get("setup_type") || url.searchParams.get("setup"));
+        const regime = normalizeText(url.searchParams.get("regime"));
+        const session = normalizeText(url.searchParams.get("session"));
+
+        const clauses = [];
+        const binds = [];
+        if (symbol) { clauses.push("symbol = ?"); binds.push(symbol); }
+        if (setupType) { clauses.push("setup_type = ?"); binds.push(setupType); }
+        if (regime) { clauses.push("regime = ?"); binds.push(regime); }
+        if (session) { clauses.push("session = ?"); binds.push(session); }
+        const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+
+        const rows = await env.DB.prepare(`
+          SELECT
+            symbol,
+            setup_type,
+            regime,
+            session,
+            confidence_bucket,
+            range_min,
+            range_max,
+            trades,
+            wins,
+            losses,
+            flats,
+            winrate,
+            avg_pnl,
+            total_pnl,
+            expectancy_score,
+            calibration_score,
+            confidence_in_bucket,
+            updated_at
+          FROM confidence_calibration_stats
+          ${where}
+          ORDER BY symbol ASC, setup_type ASC, regime ASC, session ASC, range_min ASC
+        `).bind(...binds).all();
+
+        return json({
+          ok: true,
+          count: rows.results?.length || 0,
+          filters: {
+            symbol: symbol || null,
+            setup_type: setupType || null,
+            regime: regime || null,
+            session: session || null
+          },
+          rows: (rows.results || []).map(mapStatsRow)
+        });
+      }
+
+      if (url.pathname === "/rate") {
+        const symbol = normalizeText(url.searchParams.get("symbol"));
+        const setupType = normalizeText(url.searchParams.get("setup_type") || url.searchParams.get("setup"));
+        const regime = normalizeText(url.searchParams.get("regime"));
+        const session = normalizeText(url.searchParams.get("session"));
+        const confidence = toNum(url.searchParams.get("confidence"));
+
+        if (!symbol) return json({ ok: false, error: "Missing symbol" }, 400);
+        if (!Number.isFinite(confidence)) return json({ ok: false, error: "Missing confidence" }, 400);
+
+        const bucket = bucketForConfidence(confidence);
+        const range = bucketRange(bucket);
+
+        const exact = await env.DB.prepare(`
+          SELECT *
+          FROM confidence_calibration_stats
+          WHERE symbol = ?
+            AND setup_type = ?
+            AND regime = ?
+            AND session = ?
+            AND confidence_bucket = ?
+          LIMIT 1
+        `).bind(
+          symbol,
+          setupType || "UNKNOWN",
+          regime || "UNKNOWN",
+          session || "UNKNOWN",
+          bucket
+        ).first();
+
+        const fallbackSymbol = await env.DB.prepare(`
+          SELECT *
+          FROM confidence_calibration_stats
+          WHERE symbol = ?
+            AND confidence_bucket = ?
+          ORDER BY trades DESC, updated_at DESC
+          LIMIT 1
+        `).bind(symbol, bucket).first();
+
+        const fallbackAny = await env.DB.prepare(`
+          SELECT *
+          FROM confidence_calibration_stats
+          WHERE confidence_bucket = ?
+          ORDER BY trades DESC, updated_at DESC
+          LIMIT 1
+        `).bind(bucket).first();
+
+        const row = exact || fallbackSymbol || fallbackAny;
+        if (!row) {
+          return json({
+            ok: true,
+            bucket,
+            range_min: range.min,
+            range_max: range.max,
+            bucket_found: false,
+            adjustment_hint: 1,
+            reason: "insufficient_sample"
+          });
+        }
+
+        return json({
+          ok: true,
+          bucket,
+          range_min: row.range_min,
+          range_max: row.range_max,
+          bucket_found: true,
+          symbol: row.symbol,
+          setup_type: row.setup_type,
+          regime: row.regime,
+          session: row.session,
+          trades: intNum(row.trades),
+          wins: intNum(row.wins),
+          losses: intNum(row.losses),
+          flats: intNum(row.flats),
+          winrate: round(num(row.winrate), 2),
+          avg_pnl: round(num(row.avg_pnl), 4),
+          total_pnl: round(num(row.total_pnl), 4),
+          expectancy_score: round(num(row.expectancy_score), 2),
+          calibration_score: round(num(row.calibration_score), 2),
+          confidence_in_bucket: round(num(row.confidence_in_bucket), 2),
+          adjustment_hint: adjustmentHint(num(row.calibration_score), intNum(row.trades)),
+          source: exact ? "exact" : fallbackSymbol ? "symbol_fallback" : "global_fallback",
+          updated_at: intNum(row.updated_at)
+        });
+      }
+
+      return json({ ok: false, error: "Not found", path: url.pathname }, 404);
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+};
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Max-Age": "86400"
+  };
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...corsHeaders()
+    }
+  });
+}
+
+async function ensureTables(db) {
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS confidence_calibration_stats (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL,
+      setup_type TEXT NOT NULL,
+      regime TEXT NOT NULL,
+      session TEXT NOT NULL,
+      confidence_bucket TEXT NOT NULL,
+      range_min REAL NOT NULL,
+      range_max REAL NOT NULL,
+      trades INTEGER NOT NULL DEFAULT 0,
+      wins INTEGER NOT NULL DEFAULT 0,
+      losses INTEGER NOT NULL DEFAULT 0,
+      flats INTEGER NOT NULL DEFAULT 0,
+      winrate REAL NOT NULL DEFAULT 0,
+      avg_pnl REAL NOT NULL DEFAULT 0,
+      total_pnl REAL NOT NULL DEFAULT 0,
+      expectancy_score REAL NOT NULL DEFAULT 0,
+      calibration_score REAL NOT NULL DEFAULT 0,
+      confidence_in_bucket REAL NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(symbol, setup_type, regime, session, confidence_bucket)
+    )
+  `).run();
+
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_conf_cal_symbol_bucket ON confidence_calibration_stats(symbol, confidence_bucket)`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_conf_cal_bucket ON confidence_calibration_stats(confidence_bucket, updated_at DESC)`).run();
+}
+
+function buildCalibrationRecord(row, now) {
+  const bucket = String(row.confidence_bucket || "0-39");
+  const range = bucketRange(bucket);
+  const trades = intNum(row.trades);
+  const wins = intNum(row.wins);
+  const losses = intNum(row.losses);
+  const flats = intNum(row.flats);
+  const winrate = pct(wins, trades);
+  const avgPnl = num(row.avg_pnl);
+  const totalPnl = num(row.total_pnl);
+  const expectancy = expectancyScore(winrate, avgPnl, totalPnl, trades);
+  const confidenceInBucket = sampleConfidence(trades);
+  const calibrationScore = clamp((winrate * 0.45) + (expectancy * 0.35) + (confidenceInBucket * 0.20), 0, 100);
+
+  return {
+    symbol: normalizeText(row.symbol) || "UNKNOWN",
+    setup_type: normalizeText(row.setup_type) || "UNKNOWN",
+    regime: normalizeText(row.regime_key) || "UNKNOWN",
+    session: normalizeText(row.session_key) || "UNKNOWN",
+    confidence_bucket: bucket,
+    range_min: range.min,
+    range_max: range.max,
+    trades,
+    wins,
+    losses,
+    flats,
+    winrate: round(winrate, 4),
+    avg_pnl: round(avgPnl, 6),
+    total_pnl: round(totalPnl, 6),
+    expectancy_score: round(expectancy, 4),
+    calibration_score: round(calibrationScore, 4),
+    confidence_in_bucket: round(confidenceInBucket, 4),
+    updated_at: now
+  };
+}
+
+async function upsertCalibration(db, rec) {
+  await db.prepare(`
+    INSERT INTO confidence_calibration_stats (
+      symbol, setup_type, regime, session, confidence_bucket,
+      range_min, range_max, trades, wins, losses, flats,
+      winrate, avg_pnl, total_pnl, expectancy_score,
+      calibration_score, confidence_in_bucket, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(symbol, setup_type, regime, session, confidence_bucket) DO UPDATE SET
+      range_min = excluded.range_min,
+      range_max = excluded.range_max,
+      trades = excluded.trades,
+      wins = excluded.wins,
+      losses = excluded.losses,
+      flats = excluded.flats,
+      winrate = excluded.winrate,
+      avg_pnl = excluded.avg_pnl,
+      total_pnl = excluded.total_pnl,
+      expectancy_score = excluded.expectancy_score,
+      calibration_score = excluded.calibration_score,
+      confidence_in_bucket = excluded.confidence_in_bucket,
+      updated_at = excluded.updated_at
+  `).bind(
+    rec.symbol,
+    rec.setup_type,
+    rec.regime,
+    rec.session,
+    rec.confidence_bucket,
+    rec.range_min,
+    rec.range_max,
+    rec.trades,
+    rec.wins,
+    rec.losses,
+    rec.flats,
+    rec.winrate,
+    rec.avg_pnl,
+    rec.total_pnl,
+    rec.expectancy_score,
+    rec.calibration_score,
+    rec.confidence_in_bucket,
+    rec.updated_at
+  ).run();
+}
+
+function mapStatsRow(row) {
+  return {
+    symbol: row.symbol,
+    setup_type: row.setup_type,
+    regime: row.regime,
+    session: row.session,
+    confidence_bucket: row.confidence_bucket,
+    range_min: num(row.range_min),
+    range_max: num(row.range_max),
+    trades: intNum(row.trades),
+    wins: intNum(row.wins),
+    losses: intNum(row.losses),
+    flats: intNum(row.flats),
+    winrate: round(num(row.winrate), 2),
+    avg_pnl: round(num(row.avg_pnl), 4),
+    total_pnl: round(num(row.total_pnl), 4),
+    expectancy_score: round(num(row.expectancy_score), 2),
+    calibration_score: round(num(row.calibration_score), 2),
+    confidence_in_bucket: round(num(row.confidence_in_bucket), 2),
+    adjustment_hint: adjustmentHint(num(row.calibration_score), intNum(row.trades)),
+    updated_at: intNum(row.updated_at)
+  };
+}
+
+function bucketForConfidence(confidence) {
+  const c = num(confidence);
+  if (c < 40) return "0-39";
+  if (c < 50) return "40-49";
+  if (c < 60) return "50-59";
+  if (c < 70) return "60-69";
+  if (c < 80) return "70-79";
+  if (c < 90) return "80-89";
+  return "90-100";
+}
+
+function bucketRange(bucket) {
+  switch (bucket) {
+    case "0-39": return { min: 0, max: 39 };
+    case "40-49": return { min: 40, max: 49 };
+    case "50-59": return { min: 50, max: 59 };
+    case "60-69": return { min: 60, max: 69 };
+    case "70-79": return { min: 70, max: 79 };
+    case "80-89": return { min: 80, max: 89 };
+    default: return { min: 90, max: 100 };
+  }
+}
+
+function sampleConfidence(trades) {
+  const t = intNum(trades);
+  if (t >= 50) return 90;
+  if (t >= 25) return 70;
+  if (t >= 10) return 45;
+  if (t >= 5) return 25;
+  return 10;
+}
+
+function expectancyScore(winrate, avgPnl, totalPnl, trades) {
+  const w = clamp(num(winrate), 0, 100);
+  const avg = num(avgPnl);
+  const total = num(totalPnl);
+  const t = Math.max(1, intNum(trades));
+  const pnlPerTrade = total / t;
+
+  let pnlComponent = 50;
+  if (avg > 0) pnlComponent += Math.min(25, avg * 2);
+  if (avg < 0) pnlComponent += Math.max(-25, avg * 2);
+  if (pnlPerTrade > 0) pnlComponent += Math.min(15, pnlPerTrade * 2);
+  if (pnlPerTrade < 0) pnlComponent += Math.max(-15, pnlPerTrade * 2);
+
+  return clamp((w * 0.55) + (pnlComponent * 0.45), 0, 100);
+}
+
+function adjustmentHint(calibrationScore, trades) {
+  const score = num(calibrationScore);
+  const t = intNum(trades);
+  if (t < 10) return 1;
+  if (score >= 75) return 1.1;
+  if (score >= 62) return 1.05;
+  if (score >= 48) return 1;
+  if (score >= 35) return 0.93;
+  return 0.85;
+}
+
+function normalizeText(v) {
+  return String(v || "").trim().toUpperCase();
+}
+
+function toNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function num(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function intNum(v, fallback = 0) {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function pct(part, total) {
+  const p = num(part);
+  const t = num(total);
+  if (!t || t <= 0) return 0;
+  return (p / t) * 100;
+}
+
+function round(v, digits = 4) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  const f = Math.pow(10, digits);
+  return Math.round(n * f) / f;
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function clampInt(raw, fallback, min, max) {
+  const n = parseInt(raw, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}

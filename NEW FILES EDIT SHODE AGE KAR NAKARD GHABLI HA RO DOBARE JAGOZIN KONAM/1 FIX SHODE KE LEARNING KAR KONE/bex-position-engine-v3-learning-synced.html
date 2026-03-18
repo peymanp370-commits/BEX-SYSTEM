@@ -1,0 +1,493 @@
+<script type="module">
+const DEFAULT_MIN_RR = 1.15;
+const DEFAULT_ACCOUNT_SIZE = 10000;
+const DEFAULT_RISK_PERCENT = 0.5;
+const DEFAULT_XAG_RISK_MULTIPLIER = 1.0;
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    try {
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: corsHeaders() });
+      }
+
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-position-engine",
+          version: "v7.4.1-learning-synced",
+          architecture: "planner-learning-aware",
+          hasDB: !!env.DB,
+          hasGUARD: !!env.GUARD,
+          hasSIGNAL_ENGINE: !!env.SIGNAL_ENGINE,
+          hasPRICES: !!env.PRICES,
+          config: {
+            account_size: getAccountSize(env),
+            risk_percent: getRiskPercent(env),
+            min_rr: getMinRR(env),
+            xag_risk_multiplier: getSymbolRiskMultiplier(env, "XAGUSD")
+          },
+          endpoints: ["/health", "/prepare?symbol=XAUUSD", "/recent", "/stats"]
+        });
+      }
+
+      if (url.pathname === "/recent") {
+        if (!env.DB) return json({ ok: true, items: [], note: "DB not configured" });
+        await ensureTables(env);
+        const limit = clampInt(url.searchParams.get("limit"), 20, 1, 100);
+        const rows = await env.DB.prepare(`
+          SELECT
+            id, symbol, side, signal_id, status, reason, final_confidence,
+            probability_shift, adaptation_shift, context_shift,
+            risk_percent_used, size_lots, created_at
+          FROM execution_prepares
+          ORDER BY created_at DESC
+          LIMIT ?
+        `).bind(limit).all();
+        return json({ ok: true, count: rows.results?.length || 0, items: rows.results || [] });
+      }
+
+      if (url.pathname === "/stats") {
+        if (!env.DB) return json({ ok: true, stats: {}, note: "DB not configured" });
+        await ensureTables(env);
+        const rows = await env.DB.prepare(`
+          SELECT
+            symbol,
+            COUNT(*) AS total,
+            SUM(CASE WHEN status = 'PREPARED' THEN 1 ELSE 0 END) AS prepared,
+            SUM(CASE WHEN status = 'BLOCKED' THEN 1 ELSE 0 END) AS blocked,
+            AVG(final_confidence) AS avg_final_confidence,
+            AVG(size_lots) AS avg_size_lots
+          FROM execution_prepares
+          GROUP BY symbol
+          ORDER BY total DESC
+        `).all();
+        return json({ ok: true, stats: rows.results || [] });
+      }
+
+      if (url.pathname === "/prepare") {
+        const symbol = normalizeSymbol(url.searchParams.get("symbol") || "XAUUSD");
+        const market = await fetchMarketPrice(env, symbol);
+
+        const guardResult = await resolveGuardDecision(request, env, symbol, market?.price);
+        if (!guardResult.ok) {
+          return json({
+            ok: false,
+            execute: false,
+            reason: guardResult.reason || "guard_failed",
+            details: guardResult.details || null
+          }, guardResult.status || 400);
+        }
+
+        const guard = guardResult.data || {};
+        if (guard.allowed === false) {
+          const blocked = {
+            ok: false,
+            execute: false,
+            symbol,
+            reason: guard.reason || "guard_blocked",
+            details: guard
+          };
+          await storePrepare(env, {
+            symbol,
+            side: guard.side || null,
+            signal_id: guard.signal_id || null,
+            status: "BLOCKED",
+            reason: blocked.reason,
+            payload: blocked
+          });
+          return json(blocked, 200);
+        }
+
+        const signal = guard.signal || guard.top_candidate || guard.candidate || {};
+        const side = normalizeSide(guard.side || signal.side);
+        const setupType = normalizeSetup(guard.setup_type || signal.setup_type || signal.type);
+        const entry = toNum(guard.entry ?? signal.entry ?? signal.reference_entry ?? signal?.setup_zone?.reference_entry);
+        const sl = toNum(guard.sl ?? signal.sl ?? signal.sl_reference);
+        const tp = toNum(guard.tp ?? signal.tp ?? signal.tp_reference);
+
+        const finalConfidence = clampNum(
+          toNum(guard.final_confidence ?? signal.final_confidence ?? signal.confidence ?? 50) ?? 50,
+          1,
+          100
+        );
+        const baseConfidence = clampNum(
+          toNum(guard.base_confidence ?? signal.confidence ?? signal.score ?? finalConfidence) ?? finalConfidence,
+          1,
+          100
+        );
+        const probabilityShift = toNum(guard?.learning?.probability_shift ?? guard?.probability_shift ?? 0) ?? 0;
+        const adaptationShift = toNum(guard?.learning?.adaptation_shift ?? guard?.adaptation_shift ?? 0) ?? 0;
+        const contextShift = toNum(guard?.learning?.context_shift ?? guard?.context_shift ?? 0) ?? 0;
+        const rr = calcRR(side, entry, sl, tp);
+
+        if (!side || !setupType || !isFiniteNum(entry) || !isFiniteNum(sl) || !isFiniteNum(tp) || !isFiniteNum(rr) || rr < getMinRR(env)) {
+          const blocked = {
+            ok: false,
+            execute: false,
+            symbol,
+            reason: "invalid_plan_geometry",
+            details: { side, setupType, entry, sl, tp, rr }
+          };
+          await storePrepare(env, {
+            symbol,
+            side,
+            signal_id: guard.signal_id || signal.signal_id || null,
+            status: "BLOCKED",
+            reason: blocked.reason,
+            payload: blocked
+          });
+          return json(blocked, 200);
+        }
+
+        const confidenceProfile = buildConfidenceProfile(finalConfidence);
+        const riskPercentUsed = deriveRiskPercent(env, symbol, finalConfidence);
+        const sizeLots = deriveLotSize(env, symbol, entry, sl, riskPercentUsed);
+
+        const plan = {
+          ok: true,
+          execute: true,
+          symbol,
+          side,
+          setup_type: setupType,
+          signal_id: guard.signal_id || signal.signal_id || null,
+          entry,
+          sl,
+          tp,
+          rr: round(rr, 4),
+
+          base_confidence: baseConfidence,
+          final_confidence: finalConfidence,
+          probability_shift: probabilityShift,
+          adaptation_shift: adaptationShift,
+          context_shift: contextShift,
+          learning_notes: guard?.learning?.notes || [],
+
+          risk_percent_used: riskPercentUsed,
+          size_lots: sizeLots,
+
+          management_profile: {
+            profile: confidenceProfile.profile,
+            be_trigger_r: confidenceProfile.be_trigger_r,
+            partial_trigger_r: confidenceProfile.partial_trigger_r,
+            partial_close_pct: confidenceProfile.partial_close_pct,
+            trail_mode: confidenceProfile.trail_mode,
+            tp_style: confidenceProfile.tp_style
+          },
+
+          planner_version: "v7.4.1-learning-synced"
+        };
+
+        await storePrepare(env, {
+          symbol,
+          side,
+          signal_id: plan.signal_id,
+          status: "PREPARED",
+          reason: "ready",
+          payload: plan
+        });
+
+        return json(plan);
+      }
+
+      return json({ ok: false, error: "Not found", path: url.pathname }, 404);
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+};
+
+async function resolveGuardDecision(request, env, symbol, marketPrice) {
+  if (!env.GUARD || typeof env.GUARD.fetch !== "function") {
+    return { ok: false, reason: "missing_guard_binding", status: 400 };
+  }
+
+  if (request.method === "POST") {
+    try {
+      const body = await request.text();
+      const r = await env.GUARD.fetch(`https://guard/check?symbol=${encodeURIComponent(symbol)}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body
+      });
+      const data = await safeJson(r);
+      return { ok: r.ok || data?.ok !== false, data, status: r.status };
+    } catch (err) {
+      return { ok: false, reason: "guard_post_failed", details: err?.message || String(err), status: 500 };
+    }
+  }
+
+  try {
+    const qp = marketPrice ? `&price=${encodeURIComponent(String(marketPrice))}` : "";
+    const r = await env.GUARD.fetch(`https://guard/check?symbol=${encodeURIComponent(symbol)}${qp}`);
+    const data = await safeJson(r);
+    return { ok: r.ok || data?.ok !== false, data, status: r.status };
+  } catch (err) {
+    return { ok: false, reason: "guard_fetch_failed", details: err?.message || String(err), status: 500 };
+  }
+}
+
+async function fetchMarketPrice(env, symbol) {
+  if (!env.PRICES || typeof env.PRICES.fetch !== "function") {
+    return { ok: false, price: null, source: "missing_prices_binding" };
+  }
+  try {
+    const r = await env.PRICES.fetch("https://prices/api/prices");
+    const data = await safeJson(r);
+    const price = toNum(data?.[symbol] ?? data?.[symbol]?.price);
+    return { ok: true, price, raw: data };
+  } catch {
+    return { ok: false, price: null, source: "prices_failed" };
+  }
+}
+
+function buildConfidenceProfile(finalConfidence) {
+  if (finalConfidence >= 70) {
+    return {
+      profile: "HIGH",
+      be_trigger_r: 1.0,
+      partial_trigger_r: 1.6,
+      partial_close_pct: 0.25,
+      trail_mode: "LATE",
+      tp_style: "AGGRESSIVE"
+    };
+  }
+  if (finalConfidence >= 55) {
+    return {
+      profile: "NORMAL",
+      be_trigger_r: 0.8,
+      partial_trigger_r: 1.2,
+      partial_close_pct: 0.35,
+      trail_mode: "NORMAL",
+      tp_style: "BALANCED"
+    };
+  }
+  return {
+    profile: "LOW",
+    be_trigger_r: 0.5,
+    partial_trigger_r: 0.8,
+    partial_close_pct: 0.5,
+    trail_mode: "EARLY",
+    tp_style: "DEFENSIVE"
+  };
+}
+
+function deriveRiskPercent(env, symbol, finalConfidence) {
+  const base = getRiskPercent(env);
+  const symMult = getSymbolRiskMultiplier(env, symbol);
+
+  let confidenceMult = 1.0;
+  if (finalConfidence >= 70) confidenceMult = 1.15;
+  else if (finalConfidence >= 60) confidenceMult = 1.05;
+  else if (finalConfidence < 45) confidenceMult = 0.85;
+  else if (finalConfidence < 55) confidenceMult = 0.95;
+
+  return round(base * symMult * confidenceMult, 4);
+}
+
+function deriveLotSize(env, symbol, entry, sl, riskPercentUsed) {
+  const account = getAccountSize(env);
+  const riskMoney = account * (riskPercentUsed / 100);
+  const distance = Math.abs(entry - sl);
+  if (!isFiniteNum(distance) || distance <= 0) return null;
+
+  const spec = getSymbolSpec(symbol);
+  const perLotRisk = distance / spec.tick_size * spec.tick_value;
+  if (!isFiniteNum(perLotRisk) || perLotRisk <= 0) return null;
+
+  let lots = riskMoney / perLotRisk;
+  lots = Math.max(spec.min_lot, Math.floor(lots / spec.lot_step) * spec.lot_step);
+  return round(lots, 2);
+}
+
+function getSymbolSpec(symbol) {
+  const s = normalizeSymbol(symbol);
+  if (s === "XAGUSD") {
+    return { tick_size: 0.01, tick_value: 50, min_lot: 0.01, lot_step: 0.01 };
+  }
+  return { tick_size: 0.01, tick_value: 100, min_lot: 0.01, lot_step: 0.01 };
+}
+
+function calcRR(side, entry, sl, tp) {
+  if (!isFiniteNum(entry) || !isFiniteNum(sl) || !isFiniteNum(tp)) return null;
+  const risk = Math.abs(entry - sl);
+  const reward = Math.abs(tp - entry);
+  if (risk <= 0) return null;
+  if (normalizeSide(side) === "BUY" && !(tp > entry && sl < entry)) return null;
+  if (normalizeSide(side) === "SELL" && !(tp < entry && sl > entry)) return null;
+  return reward / risk;
+}
+
+async function ensureTables(env) {
+  if (!env.DB) return;
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS execution_prepares (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT,
+      side TEXT,
+      signal_id TEXT,
+      status TEXT,
+      reason TEXT,
+      base_confidence REAL,
+      final_confidence REAL,
+      probability_shift REAL,
+      adaptation_shift REAL,
+      context_shift REAL,
+      risk_percent_used REAL,
+      size_lots REAL,
+      payload_json TEXT,
+      created_at INTEGER
+    )
+  `).run();
+  const cols = [
+    "base_confidence REAL",
+    "final_confidence REAL",
+    "probability_shift REAL",
+    "adaptation_shift REAL",
+    "context_shift REAL",
+    "risk_percent_used REAL",
+    "size_lots REAL",
+    "payload_json TEXT"
+  ];
+  for (const c of cols) await tryAddColumn(env.DB, "execution_prepares", c);
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_execution_prepares_created_at ON execution_prepares(created_at DESC)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_execution_prepares_signal_id ON execution_prepares(signal_id)`).run();
+}
+
+async function tryAddColumn(db, table, columnDef) {
+  try {
+    await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${columnDef}`).run();
+  } catch (err) {
+    const msg = String(err?.message || err).toLowerCase();
+    if (msg.includes("duplicate column") || msg.includes("already exists")) return;
+    throw err;
+  }
+}
+
+async function storePrepare(env, row) {
+  if (!env.DB) return;
+  await ensureTables(env);
+  const payload = safeParse(row.payload);
+  await env.DB.prepare(`
+    INSERT INTO execution_prepares (
+      symbol, side, signal_id, status, reason,
+      base_confidence, final_confidence,
+      probability_shift, adaptation_shift, context_shift,
+      risk_percent_used, size_lots, payload_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    row.symbol || null,
+    row.side || null,
+    row.signal_id || null,
+    row.status || null,
+    row.reason || null,
+    toNum(payload?.base_confidence),
+    toNum(payload?.final_confidence),
+    toNum(payload?.probability_shift ?? payload?.learning?.probability_shift),
+    toNum(payload?.adaptation_shift ?? payload?.learning?.adaptation_shift),
+    toNum(payload?.context_shift ?? payload?.learning?.context_shift),
+    toNum(payload?.risk_percent_used),
+    toNum(payload?.size_lots),
+    JSON.stringify(payload || {}),
+    Date.now()
+  ).run();
+}
+
+function safeParse(v) {
+  try { return JSON.parse(JSON.stringify(v || {})); } catch { return v || {}; }
+}
+
+async function safeJson(res) {
+  try { return await res.json(); } catch { return null; }
+}
+
+function normalizeSymbol(v) {
+  const s = String(v || "").trim().toUpperCase();
+  if (s === "XAU") return "XAUUSD";
+  if (s === "XAG") return "XAGUSD";
+  return s;
+}
+
+function normalizeSide(v) {
+  const s = String(v || "").trim().toUpperCase();
+  return s === "BUY" || s === "SELL" ? s : null;
+}
+
+function normalizeSetup(v) {
+  const s = String(v || "").trim().toUpperCase();
+  return s || null;
+}
+
+function getAccountSize(env) {
+  const v = Number(env.ACCOUNT_SIZE);
+  return Number.isFinite(v) ? v : DEFAULT_ACCOUNT_SIZE;
+}
+
+function getRiskPercent(env) {
+  const v = Number(env.RISK_PERCENT);
+  return Number.isFinite(v) ? v : DEFAULT_RISK_PERCENT;
+}
+
+function getSymbolRiskMultiplier(env, symbol) {
+  const s = normalizeSymbol(symbol);
+  if (s === "XAGUSD") {
+    const v = Number(env.XAG_RISK_MULTIPLIER);
+    return Number.isFinite(v) ? v : DEFAULT_XAG_RISK_MULTIPLIER;
+  }
+  return 1.0;
+}
+
+function getMinRR(env) {
+  const v = Number(env.MIN_RR);
+  return Number.isFinite(v) ? v : DEFAULT_MIN_RR;
+}
+
+function toNum(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isFiniteNum(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function clampNum(v, min, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, n));
+}
+
+function clampInt(v, fallback, min, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function round(v, d = 4) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return null;
+  const p = 10 ** d;
+  return Math.round(n * p) / p;
+}
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Max-Age": "86400"
+  };
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...corsHeaders()
+    }
+  });
+}
+</script>

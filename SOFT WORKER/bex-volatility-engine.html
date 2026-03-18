@@ -1,0 +1,171 @@
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    try {
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-volatility-engine",
+          now: Date.now(),
+          hasCANDLES: !!env.CANDLES
+        });
+      }
+
+      if (url.pathname === "/run") {
+        const symbol = (url.searchParams.get("symbol") || "XAUUSD").toUpperCase().trim();
+
+        const candles = await fetchCandles(env, symbol, "15m", 80);
+        const result = buildVolatilitySummary(symbol, candles);
+
+        return json({
+          ok: true,
+          symbol,
+          state: result.state,
+          volatility_state: result.state,
+          notes: result.notes,
+          details: result.details
+        });
+      }
+
+      return json({
+        ok: false,
+        error: "Not found",
+        path: url.pathname,
+        endpoints: ["/health", "/run"]
+      }, 404);
+    } catch (err) {
+      return json({
+        ok: false,
+        error: err?.message || String(err)
+      }, 500);
+    }
+  }
+};
+
+async function fetchCandles(env, symbol, tf = "15m", limit = 80) {
+  if (!env.CANDLES || typeof env.CANDLES.fetch !== "function") {
+    throw new Error("CANDLES binding missing");
+  }
+
+  const r = await env.CANDLES.fetch(
+    new Request(
+      `https://internal/candles?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(tf)}&limit=${encodeURIComponent(String(limit))}`,
+      { headers: { accept: "application/json" } }
+    )
+  );
+
+  const data = await r.json();
+  const candles = Array.isArray(data?.candles) ? data.candles : [];
+
+  return candles.map(c => ({
+    o: Number(c.open ?? c.o),
+    h: Number(c.high ?? c.h),
+    l: Number(c.low ?? c.l),
+    c: Number(c.close ?? c.c),
+  }));
+}
+
+function buildVolatilitySummary(symbol, candles) {
+  if (!Array.isArray(candles) || candles.length < 20) {
+    return {
+      state: "NORMAL",
+      notes: ["volatility_insufficient_history"],
+      details: {
+        atr14: null,
+        avg_range_20: null,
+        last_close: null
+      }
+    };
+  }
+
+  const closes = candles.map(c => c.c).filter(Number.isFinite);
+  const lastClose = closes[closes.length - 1];
+
+  const atr14 = calcAtr(candles, 14);
+  const avgRange20 = avg(
+    candles.slice(-20).map(c => Math.max(0, (c.h || 0) - (c.l || 0)))
+  );
+
+  let atrPct = null;
+  if (Number.isFinite(atr14) && Number.isFinite(lastClose) && lastClose > 0) {
+    atrPct = (atr14 / lastClose) * 100;
+  }
+
+  let state = "NORMAL";
+  const notes = [];
+
+  if (!Number.isFinite(atrPct)) {
+    notes.push("atr_pct_unavailable");
+  } else if (atrPct < 0.12) {
+    state = "LOW";
+    notes.push("volatility_compressed");
+  } else if (atrPct > 0.6) {
+    state = "HIGH";
+    notes.push("volatility_expanded");
+  } else {
+    notes.push("volatility_normal");
+  }
+
+  return {
+    state,
+    notes,
+    details: {
+      atr14: Number.isFinite(atr14) ? round(atr14, 6) : null,
+      avg_range_20: Number.isFinite(avgRange20) ? round(avgRange20, 6) : null,
+      atr_pct: Number.isFinite(atrPct) ? round(atrPct, 4) : null,
+      last_close: Number.isFinite(lastClose) ? round(lastClose, 6) : null
+    }
+  };
+}
+
+function calcAtr(candles, period = 14) {
+  if (!Array.isArray(candles) || candles.length < period + 1) return NaN;
+
+  const trs = [];
+  for (let i = 1; i < candles.length; i++) {
+    const h = candles[i].h;
+    const l = candles[i].l;
+    const pc = candles[i - 1].c;
+
+    if (![h, l, pc].every(Number.isFinite)) continue;
+
+    const tr = Math.max(
+      h - l,
+      Math.abs(h - pc),
+      Math.abs(l - pc)
+    );
+    trs.push(tr);
+  }
+
+  if (trs.length < period) return NaN;
+
+  let atr = trs.slice(0, period).reduce((s, x) => s + x, 0) / period;
+  for (let i = period; i < trs.length; i++) {
+    atr = (atr * (period - 1) + trs[i]) / period;
+  }
+
+  return atr;
+}
+
+function avg(arr) {
+  if (!Array.isArray(arr) || !arr.length) return NaN;
+  const nums = arr.filter(Number.isFinite);
+  if (!nums.length) return NaN;
+  return nums.reduce((s, x) => s + x, 0) / nums.length;
+}
+
+function round(n, d = 6) {
+  const p = 10 ** d;
+  return Math.round(Number(n) * p) / p;
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store"
+    }
+  });
+}

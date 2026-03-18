@@ -1,0 +1,717 @@
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    try {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { headers: corsHeaders() });
+      }
+
+      if (env.REPORT_DB) {
+        await ensureReportTables(env.REPORT_DB);
+      }
+
+      if (url.pathname === '/health') {
+        return json({
+          ok: true,
+          worker: 'bex-report-export-telegram-v4-safe',
+          now: Date.now(),
+          has_report_engine_binding: !!env.REPORT_ENGINE,
+          has_report_db: !!env.REPORT_DB,
+          has_telegram_bot_token: !!env.TELEGRAM_BOT_TOKEN,
+          has_telegram_chat_id: !!env.TELEGRAM_CHAT_ID,
+          telegram_send_ready: !!env.TELEGRAM_BOT_TOKEN && !!env.TELEGRAM_CHAT_ID,
+          endpoints: [
+            '/health',
+            '/preview?period=daily|weekly|monthly',
+            '/export?period=daily|weekly|monthly&format=csv',
+            '/send?period=daily|weekly|monthly&token=YOUR_SEND_TOKEN',
+            '/history?period=daily&limit=30',
+            '/stats?group_by=day|week|month|symbol|side|hour|weekday&period=daily',
+            '/latest?period=daily',
+            '/debug/config'
+          ]
+        });
+      }
+
+      if (url.pathname === '/preview') {
+        const params = parseParams(url, env);
+        const report = await fetchReport(env, params);
+        const csv = buildCsv(report, params);
+        return json({
+          ok: true,
+          period: params.period,
+          filename: buildFilename(params),
+          caption: buildCaption(report, params),
+          preview_csv_first_2200_chars: csv.slice(0, 2200)
+        });
+      }
+
+      if (url.pathname === '/export') {
+        const params = parseParams(url, env);
+        const format = (url.searchParams.get('format') || 'csv').toLowerCase();
+        if (format !== 'csv') return json({ ok: false, error: 'Only csv is supported.' }, 400);
+
+        const report = await fetchReport(env, params);
+        const csv = buildCsv(report, params);
+        const filename = buildFilename(params);
+
+        if (env.REPORT_DB) {
+          ctx.waitUntil(saveSnapshot(env.REPORT_DB, report, params, { mode: 'export', sent: false }));
+        }
+
+        return new Response(csv, {
+          status: 200,
+          headers: {
+            ...corsHeaders(),
+            'content-type': 'text/csv; charset=utf-8',
+            'content-disposition': `attachment; filename="${filename}"`
+          }
+        });
+      }
+
+      if (url.pathname === '/send') {
+        authorizeSend(url, env);
+        assertTelegramReady(env);
+        const params = parseParams(url, env);
+        const report = await fetchReport(env, params);
+        const csv = buildCsv(report, params);
+        const filename = buildFilename(params);
+        const caption = buildCaption(report, params);
+        const telegram = await sendTelegramDocument(env, { filename, csv, caption });
+
+        if (env.REPORT_DB) {
+          ctx.waitUntil(saveSnapshot(env.REPORT_DB, report, params, {
+            mode: 'send',
+            sent: true,
+            telegram_message_id: telegram?.result?.message_id || null,
+            telegram_chat_id: telegram?.result?.chat?.id || null,
+            filename
+          }));
+        }
+
+        return json({
+          ok: true,
+          worker: 'bex-report-export-telegram-v4-safe',
+          sent: true,
+          period: params.period,
+          filename,
+          caption,
+          telegram_ok: telegram.ok,
+          telegram_result: telegram.result || null
+        });
+      }
+
+      if (url.pathname === '/debug/config') {
+        return json({
+          ok: true,
+          worker: 'bex-report-export-telegram-v4-safe',
+          has_report_engine_binding: !!env.REPORT_ENGINE,
+          has_report_db: !!env.REPORT_DB,
+          has_telegram_bot_token: !!env.TELEGRAM_BOT_TOKEN,
+          has_telegram_chat_id: !!env.TELEGRAM_CHAT_ID,
+          has_send_token: !!env.SEND_TOKEN,
+          default_tz: env.DEFAULT_TZ || 'America/Toronto',
+          schedule_reports: env.SCHEDULE_REPORTS || 'daily',
+          telegram_send_ready: !!env.TELEGRAM_BOT_TOKEN && !!env.TELEGRAM_CHAT_ID
+        });
+      }
+
+      if (url.pathname === '/latest') {
+        if (!env.REPORT_DB) return json({ ok: false, error: 'Missing REPORT_DB binding.' }, 400);
+        const period = normalizePeriod(url.searchParams.get('period') || 'daily');
+        const latest = await getLatestSnapshot(env.REPORT_DB, period);
+        return json({ ok: true, period, latest });
+      }
+
+      if (url.pathname === '/history') {
+        if (!env.REPORT_DB) return json({ ok: false, error: 'Missing REPORT_DB binding.' }, 400);
+        const period = normalizePeriod(url.searchParams.get('period') || 'daily');
+        const limit = clampInt(url.searchParams.get('limit'), 30, 1, 365);
+        const history = await getSnapshotHistory(env.REPORT_DB, period, limit);
+        return json({ ok: true, period, limit, history });
+      }
+
+      if (url.pathname === '/stats') {
+        if (!env.REPORT_DB) return json({ ok: false, error: 'Missing REPORT_DB binding.' }, 400);
+        const period = normalizePeriod(url.searchParams.get('period') || 'daily');
+        const groupBy = String(url.searchParams.get('group_by') || 'day').trim().toLowerCase();
+        const stats = await getAggregateStats(env.REPORT_DB, period, groupBy);
+        return json({ ok: true, period, group_by: groupBy, stats });
+      }
+
+      return json({ ok: false, error: 'Not found', path: url.pathname }, 404);
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  },
+
+  async scheduled(controller, env, ctx) {
+    if (!env.REPORT_ENGINE || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
+    if (env.REPORT_DB) await ensureReportTables(env.REPORT_DB);
+
+    const jobs = parseScheduleJobs(env.SCHEDULE_REPORTS || 'daily');
+    for (const period of jobs) {
+      ctx.waitUntil(runScheduledSend(env, period).catch(err => console.log('scheduled_send_failed', period, err?.message || String(err))));
+    }
+  }
+};
+
+async function runScheduledSend(env, period) {
+  const params = {
+    period,
+    symbol: '',
+    entry_side_real: '',
+    close_reason: '',
+    account_login: '',
+    tz: env.DEFAULT_TZ || 'America/Toronto'
+  };
+
+  const report = await fetchReport(env, params);
+  const csv = buildCsv(report, params);
+  const filename = buildFilename(params);
+  const caption = buildCaption(report, params);
+  assertTelegramReady(env);
+  const telegram = await sendTelegramDocument(env, { filename, csv, caption });
+
+  if (env.REPORT_DB) {
+    await saveSnapshot(env.REPORT_DB, report, params, {
+      mode: 'scheduled',
+      sent: true,
+      telegram_message_id: telegram?.result?.message_id || null,
+      telegram_chat_id: telegram?.result?.chat?.id || null,
+      filename
+    });
+  }
+}
+
+async function ensureReportTables(db) {
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS report_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      snapshot_key TEXT NOT NULL UNIQUE,
+      period TEXT NOT NULL,
+      date_key TEXT NOT NULL,
+      timezone TEXT,
+      symbol_filter TEXT,
+      side_filter TEXT,
+      close_reason_filter TEXT,
+      account_login_filter TEXT,
+      trades INTEGER,
+      wins INTEGER,
+      losses INTEGER,
+      flats INTEGER,
+      win_rate REAL,
+      gross_profit REAL,
+      gross_loss REAL,
+      net_pnl REAL,
+      profit_factor REAL,
+      expectancy REAL,
+      avg_win REAL,
+      avg_loss REAL,
+      avg_hold_minutes REAL,
+      max_drawdown REAL,
+      best_symbol TEXT,
+      worst_symbol TEXT,
+      best_hour TEXT,
+      worst_hour TEXT,
+      best_day TEXT,
+      best_side TEXT,
+      top_loss_reason TEXT,
+      trade_delta REAL,
+      win_rate_delta REAL,
+      net_pnl_delta REAL,
+      improved INTEGER,
+      source_mode TEXT,
+      sent INTEGER DEFAULT 0,
+      telegram_message_id TEXT,
+      telegram_chat_id TEXT,
+      filename TEXT,
+      raw_json TEXT,
+      created_at INTEGER NOT NULL
+    )
+  `).run();
+
+  await db.prepare(`
+    CREATE TABLE IF NOT EXISTS report_breakdowns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      snapshot_key TEXT NOT NULL,
+      section TEXT NOT NULL,
+      bucket_key TEXT NOT NULL,
+      trades INTEGER,
+      wins INTEGER,
+      losses INTEGER,
+      flats INTEGER,
+      net_pnl REAL,
+      win_rate REAL,
+      avg_pnl REAL,
+      profit_factor REAL,
+      trade_share REAL,
+      created_at INTEGER NOT NULL,
+      UNIQUE(snapshot_key, section, bucket_key)
+    )
+  `).run();
+
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_report_snapshots_period_date ON report_snapshots(period, date_key DESC)`).run();
+  await db.prepare(`CREATE INDEX IF NOT EXISTS idx_report_breakdowns_section_key ON report_breakdowns(section, bucket_key)`).run();
+}
+
+function parseScheduleJobs(raw) {
+  return String(raw || 'daily')
+    .split(',')
+    .map(x => x.trim().toLowerCase())
+    .filter(x => ['daily', 'weekly', 'monthly'].includes(x));
+}
+
+function parseParams(url, env) {
+  return {
+    period: normalizePeriod(url.searchParams.get('period') || 'daily'),
+    symbol: normalizeUpper(url.searchParams.get('symbol')),
+    entry_side_real: normalizeUpper(url.searchParams.get('entry_side_real') || url.searchParams.get('side')),
+    close_reason: normalizeUpper(url.searchParams.get('close_reason')),
+    account_login: normalizeText(url.searchParams.get('account_login') || url.searchParams.get('login')),
+    tz: String(url.searchParams.get('tz') || env.DEFAULT_TZ || 'America/Toronto').trim() || 'America/Toronto'
+  };
+}
+
+function normalizePeriod(period) {
+  const p = String(period || 'daily').trim().toLowerCase();
+  if (!['daily', 'weekly', 'monthly'].includes(p)) throw new Error('Invalid period. Use daily, weekly, or monthly.');
+  return p;
+}
+
+function authorizeSend(url, env) {
+  if (!env.SEND_TOKEN) return;
+  const token = String(url.searchParams.get('token') || '').trim();
+  if (!token || token !== env.SEND_TOKEN) throw new Error('Unauthorized send request.');
+}
+
+async function fetchReport(env, params) {
+  if (!env.REPORT_ENGINE) throw new Error('Missing REPORT_ENGINE service binding.');
+
+  const u = new URL('https://report-engine.internal/report');
+  u.searchParams.set('period', params.period);
+  if (params.symbol) u.searchParams.set('symbol', params.symbol);
+  if (params.entry_side_real) u.searchParams.set('entry_side_real', params.entry_side_real);
+  if (params.close_reason) u.searchParams.set('close_reason', params.close_reason);
+  if (params.account_login) u.searchParams.set('account_login', params.account_login);
+  if (params.tz) u.searchParams.set('tz', params.tz);
+
+  const res = await env.REPORT_ENGINE.fetch(new Request(u.toString(), {
+    method: 'GET',
+    headers: { 'content-type': 'application/json' }
+  }));
+
+  const text = await res.text();
+  if (!res.ok) throw new Error(`Report fetch failed: ${res.status} ${text.slice(0, 300)}`);
+
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error('Report response was not valid JSON.');
+  }
+  if (!data?.ok) throw new Error(data?.error || 'Report engine returned not ok.');
+  return data;
+}
+
+function buildFilename(params) {
+  const date = isoDateNowToronto();
+  const bits = ['bex', params.period, 'report', date];
+  if (params.symbol) bits.push(params.symbol);
+  if (params.entry_side_real) bits.push(params.entry_side_real);
+  return `${bits.join('-').toLowerCase()}.csv`;
+}
+
+function buildCaption(report, params) {
+  const h = report?.report?.headline || {};
+  const intel = report?.report?.intelligence || {};
+  const bestSymbol = intel.best_symbol?.key || 'n/a';
+  const worstSymbol = intel.worst_symbol?.key || 'n/a';
+  const bestHour = intel.best_hour?.bucket || intel.best_hour?.key || 'n/a';
+  const worstHour = intel.worst_hour?.bucket || intel.worst_hour?.key || 'n/a';
+  const improved = report?.versus_previous?.improved;
+  const direction = improved === true ? 'Improved' : improved === false ? 'Weakened' : 'No comparison';
+
+  return [
+    `BEX ${params.period.toUpperCase()} Report`,
+    `Trades: ${safeNum(h.trades)}`,
+    `Win rate: ${safeNum(h.win_rate)}%`,
+    `Net PnL: ${fmt(safeNum(h.net_pnl))}`,
+    `Profit factor: ${safeNum(h.profit_factor)}`,
+    `Best symbol: ${bestSymbol}`,
+    `Worst symbol: ${worstSymbol}`,
+    `Best hour: ${bestHour}`,
+    `Worst hour: ${worstHour}`,
+    `Vs previous: ${direction}`
+  ].join('\n');
+}
+
+function buildCsv(report, params) {
+  const rows = [];
+  const rep = report?.report || {};
+  const headline = rep.headline || {};
+  const intel = rep.intelligence || {};
+  const comparison = report?.versus_previous || {};
+  const filters = report?.filters || {};
+
+  rows.push(['BEX REPORT']);
+  rows.push(['Period', params.period]);
+  rows.push(['Timezone', report?.timezone || params.tz || 'America/Toronto']);
+  rows.push(['Generated At', isoNowToronto()]);
+  rows.push(['Range', rep?.range?.label || '']);
+  rows.push(['Start', rep?.range?.start_iso || '']);
+  rows.push(['End', rep?.range?.end_iso || '']);
+  rows.push([]);
+
+  rows.push(['SUMMARY']);
+  rows.push(['Metric', 'Value']);
+  rows.push(['Trades', primitive(headline.trades)]);
+  rows.push(['Wins', primitive(headline.wins)]);
+  rows.push(['Losses', primitive(headline.losses)]);
+  rows.push(['Flats', primitive(headline.flats)]);
+  rows.push(['Win Rate %', primitive(headline.win_rate)]);
+  rows.push(['Net PnL', primitive(headline.net_pnl)]);
+  rows.push(['Gross Profit', primitive(headline.gross_profit)]);
+  rows.push(['Gross Loss', primitive(headline.gross_loss)]);
+  rows.push(['Profit Factor', primitive(headline.profit_factor)]);
+  rows.push(['Expectancy', primitive(headline.expectancy)]);
+  rows.push(['Avg Win', primitive(headline.avg_win)]);
+  rows.push(['Avg Loss', primitive(headline.avg_loss)]);
+  rows.push(['Avg Hold Minutes', primitive(headline.avg_hold_minutes)]);
+  rows.push(['Max Drawdown', primitive(headline.max_drawdown)]);
+  rows.push([]);
+
+  rows.push(['COMPARISON VS PREVIOUS']);
+  rows.push(['Metric', 'Value']);
+  rows.push(['Improved', primitive(comparison.improved)]);
+  rows.push(['Trade Delta', primitive(comparison.trade_delta)]);
+  rows.push(['Win Rate Delta', primitive(comparison.win_rate_delta)]);
+  rows.push(['Net PnL Delta', primitive(comparison.net_pnl_delta)]);
+  rows.push(['Gross Profit Delta', primitive(comparison.gross_profit_delta)]);
+  rows.push(['Gross Loss Delta', primitive(comparison.gross_loss_delta)]);
+  rows.push(['Profit Factor Delta', primitive(comparison.profit_factor_delta)]);
+  rows.push(['Max Drawdown Delta', primitive(comparison.max_drawdown_delta)]);
+  rows.push([]);
+
+  rows.push(['KEY INSIGHTS']);
+  rows.push(['Metric', 'Value']);
+  rows.push(['Best Symbol', primitive(intel.best_symbol?.key)]);
+  rows.push(['Best Symbol Net PnL', primitive(intel.best_symbol?.net_pnl)]);
+  rows.push(['Worst Symbol', primitive(intel.worst_symbol?.key)]);
+  rows.push(['Worst Symbol Net PnL', primitive(intel.worst_symbol?.net_pnl)]);
+  rows.push(['Best Hour', primitive(intel.best_hour?.bucket || intel.best_hour?.key)]);
+  rows.push(['Best Hour Net PnL', primitive(intel.best_hour?.net_pnl)]);
+  rows.push(['Worst Hour', primitive(intel.worst_hour?.bucket || intel.worst_hour?.key)]);
+  rows.push(['Worst Hour Net PnL', primitive(intel.worst_hour?.net_pnl)]);
+  rows.push(['Best Day', primitive(intel.best_day?.key)]);
+  rows.push(['Best Side', primitive(intel.best_side?.key)]);
+  rows.push(['Top Loss Reason', primitive(intel.top_loss_reasons?.[0]?.key)]);
+  rows.push([]);
+
+  rows.push(['FILTERS']);
+  rows.push(['Filter', 'Value']);
+  rows.push(['Symbol', filters.symbol || 'ALL']);
+  rows.push(['Entry Side', filters.entry_side_real || 'ALL']);
+  rows.push(['Close Reason', filters.close_reason || 'ALL']);
+  rows.push(['Account Login', filters.account_login || 'ALL']);
+  rows.push([]);
+
+  appendTable(rows, 'BY SYMBOL', rep?.breakdowns?.by_symbol || [], ['key', 'trades', 'wins', 'losses', 'net_pnl', 'win_rate', 'avg_pnl', 'profit_factor']);
+  appendTable(rows, 'BY SIDE', rep?.breakdowns?.by_side || [], ['key', 'trades', 'wins', 'losses', 'net_pnl', 'win_rate', 'avg_pnl', 'profit_factor']);
+  appendTable(rows, 'BY DAY OF WEEK', rep?.breakdowns?.by_day_of_week || [], ['key', 'trades', 'wins', 'losses', 'net_pnl', 'win_rate', 'avg_pnl', 'profit_factor']);
+  appendTable(rows, 'BY HOUR', rep?.breakdowns?.by_hour || [], ['key', 'trades', 'wins', 'losses', 'net_pnl', 'win_rate', 'avg_pnl', 'profit_factor']);
+  appendTable(rows, 'BY CLOSE REASON', rep?.breakdowns?.by_close_reason || [], ['key', 'trades', 'wins', 'losses', 'net_pnl', 'win_rate', 'avg_pnl', 'profit_factor']);
+
+  if (Array.isArray(report?.notes) && report.notes.length) {
+    rows.push(['NOTES']);
+    rows.push(['#', 'Text']);
+    report.notes.forEach((note, i) => rows.push([i + 1, primitive(note)]));
+    rows.push([]);
+  }
+
+  return toCsv(rows);
+}
+
+function appendTable(rows, title, data, preferredColumns) {
+  rows.push([title]);
+  if (!Array.isArray(data) || !data.length) {
+    rows.push(['No data']);
+    rows.push([]);
+    return;
+  }
+  rows.push(preferredColumns);
+  for (const item of data) {
+    rows.push(preferredColumns.map(col => primitive(item[col])));
+  }
+  rows.push([]);
+}
+
+async function saveSnapshot(db, report, params, delivery = {}) {
+  const rep = report?.report || {};
+  const headline = rep.headline || {};
+  const intel = rep.intelligence || {};
+  const comparison = report?.versus_previous || {};
+  const dateKey = rep?.range?.label?.split(' ')[0] || isoDateNowToronto();
+  const snapshotKey = makeSnapshotKey(params.period, dateKey, params, delivery.mode || 'manual');
+  const now = Date.now();
+
+  await db.prepare(`
+    INSERT OR REPLACE INTO report_snapshots (
+      snapshot_key, period, date_key, timezone,
+      symbol_filter, side_filter, close_reason_filter, account_login_filter,
+      trades, wins, losses, flats, win_rate,
+      gross_profit, gross_loss, net_pnl, profit_factor,
+      expectancy, avg_win, avg_loss, avg_hold_minutes, max_drawdown,
+      best_symbol, worst_symbol, best_hour, worst_hour, best_day, best_side, top_loss_reason,
+      trade_delta, win_rate_delta, net_pnl_delta, improved,
+      source_mode, sent, telegram_message_id, telegram_chat_id, filename,
+      raw_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    snapshotKey,
+    params.period,
+    dateKey,
+    report?.timezone || params.tz || 'America/Toronto',
+    params.symbol || null,
+    params.entry_side_real || null,
+    params.close_reason || null,
+    params.account_login || null,
+    safeNum(headline.trades),
+    safeNum(headline.wins),
+    safeNum(headline.losses),
+    safeNum(headline.flats),
+    safeNum(headline.win_rate),
+    safeNum(headline.gross_profit),
+    safeNum(headline.gross_loss),
+    safeNum(headline.net_pnl),
+    nullableNum(headline.profit_factor),
+    safeNum(headline.expectancy),
+    safeNum(headline.avg_win),
+    safeNum(headline.avg_loss),
+    safeNum(headline.avg_hold_minutes),
+    safeNum(headline.max_drawdown),
+    intel.best_symbol?.key || null,
+    intel.worst_symbol?.key || null,
+    intel.best_hour?.bucket || intel.best_hour?.key || null,
+    intel.worst_hour?.bucket || intel.worst_hour?.key || null,
+    intel.best_day?.key || null,
+    intel.best_side?.key || null,
+    intel.top_loss_reasons?.[0]?.key || null,
+    safeNum(comparison.trade_delta),
+    safeNum(comparison.win_rate_delta),
+    safeNum(comparison.net_pnl_delta),
+comparison.improved === true ? 1 : comparison.improved === false ? 0 : null,
+    delivery.mode || 'manual',
+    delivery.sent ? 1 : 0,
+    delivery.telegram_message_id ? String(delivery.telegram_message_id) : null,
+    delivery.telegram_chat_id ? String(delivery.telegram_chat_id) : null,
+    delivery.filename || null,
+    JSON.stringify(report),
+    now
+  ).run();
+
+  await db.prepare(`DELETE FROM report_breakdowns WHERE snapshot_key = ?`).bind(snapshotKey).run();
+
+  const sectionMap = {
+    by_symbol: rep?.breakdowns?.by_symbol || [],
+    by_side: rep?.breakdowns?.by_side || [],
+    by_day_of_week: rep?.breakdowns?.by_day_of_week || [],
+    by_hour: rep?.breakdowns?.by_hour || [],
+    by_close_reason: rep?.breakdowns?.by_close_reason || []
+  };
+
+  for (const [section, items] of Object.entries(sectionMap)) {
+    for (const item of items) {
+      await db.prepare(`
+        INSERT OR REPLACE INTO report_breakdowns (
+          snapshot_key, section, bucket_key, trades, wins, losses, flats,
+          net_pnl, win_rate, avg_pnl, profit_factor, trade_share, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        snapshotKey,
+        section,
+        String(item.key || ''),
+        safeNum(item.trades),
+        safeNum(item.wins),
+        safeNum(item.losses),
+        safeNum(item.flats),
+        safeNum(item.net_pnl),
+        safeNum(item.win_rate),
+        safeNum(item.avg_pnl),
+        nullableNum(item.profit_factor),
+        safeNum(item.trade_share),
+        now
+      ).run();
+    }
+  }
+}
+
+async function getLatestSnapshot(db, period) {
+  const rs = await db.prepare(`
+    SELECT snapshot_key, period, date_key, trades, wins, losses, win_rate, net_pnl,
+           profit_factor, best_symbol, worst_symbol, best_hour, worst_hour,
+           top_loss_reason, sent, filename, created_at
+    FROM report_snapshots
+    WHERE period = ?
+    ORDER BY created_at DESC
+    LIMIT 1
+  `).bind(period).first();
+  return rs || null;
+}
+
+async function getSnapshotHistory(db, period, limit) {
+  const rs = await db.prepare(`
+    SELECT snapshot_key, period, date_key, trades, wins, losses, win_rate,
+           gross_profit, gross_loss, net_pnl, profit_factor, best_symbol,
+           worst_symbol, best_hour, worst_hour, best_day, best_side,
+           top_loss_reason, sent, filename, created_at
+    FROM report_snapshots
+    WHERE period = ?
+    ORDER BY created_at DESC
+    LIMIT ?
+  `).bind(period, limit).all();
+  return rs.results || [];
+}
+
+async function getAggregateStats(db, period, groupBy) {
+  if (['day', 'week', 'month'].includes(groupBy)) {
+    const periodExpr = groupBy === 'day'
+      ? "date(date_key)"
+      : groupBy === 'week'
+        ? "strftime('%Y-W%W', date(date_key))"
+        : "strftime('%Y-%m', date(date_key))";
+
+    const rs = await db.prepare(`
+      SELECT ${periodExpr} AS bucket,
+             COUNT(*) AS reports,
+             SUM(trades) AS trades,
+             SUM(wins) AS wins,
+             SUM(losses) AS losses,
+             ROUND(AVG(win_rate), 2) AS avg_win_rate,
+             ROUND(SUM(net_pnl), 2) AS net_pnl,
+             ROUND(AVG(profit_factor), 3) AS avg_profit_factor
+      FROM report_snapshots
+      WHERE period = ?
+      GROUP BY bucket
+      ORDER BY bucket DESC
+      LIMIT 100
+    `).bind(period).all();
+    return rs.results || [];
+  }
+
+  const sectionMap = {
+    symbol: 'by_symbol',
+    side: 'by_side',
+    hour: 'by_hour',
+    weekday: 'by_day_of_week',
+    reason: 'by_close_reason'
+  };
+  const section = sectionMap[groupBy];
+  if (!section) throw new Error('Invalid group_by. Use day, week, month, symbol, side, hour, weekday, or reason.');
+
+  const rs = await db.prepare(`
+    SELECT rb.bucket_key AS bucket,
+           COUNT(*) AS reports,
+           SUM(rb.trades) AS trades,
+           SUM(rb.wins) AS wins,
+           SUM(rb.losses) AS losses,
+           ROUND(AVG(rb.win_rate), 2) AS avg_win_rate,
+           ROUND(SUM(rb.net_pnl), 2) AS net_pnl,
+           ROUND(AVG(rb.avg_pnl), 2) AS avg_pnl,
+           ROUND(AVG(rb.profit_factor), 3) AS avg_profit_factor
+    FROM report_breakdowns rb
+    JOIN report_snapshots rs ON rs.snapshot_key = rb.snapshot_key
+    WHERE rs.period = ? AND rb.section = ?
+    GROUP BY rb.bucket_key
+    ORDER BY net_pnl DESC, trades DESC
+    LIMIT 100
+  `).bind(period, section).all();
+
+  return rs.results || [];
+}
+
+function makeSnapshotKey(period, dateKey, params, mode) {
+  return [period, dateKey, params.symbol || 'ALL', params.entry_side_real || 'ALL', params.close_reason || 'ALL', params.account_login || 'ALL', mode || 'manual']
+    .join('|');
+}
+
+function assertTelegramReady(env) {
+  if (!env.TELEGRAM_BOT_TOKEN) throw new Error('Missing TELEGRAM_BOT_TOKEN env var.');
+  if (!env.TELEGRAM_CHAT_ID) throw new Error('Missing TELEGRAM_CHAT_ID env var.');
+}
+
+async function sendTelegramDocument(env, { filename, csv, caption }) {
+  if (!env.TELEGRAM_BOT_TOKEN) throw new Error('Missing TELEGRAM_BOT_TOKEN env var.');
+  if (!env.TELEGRAM_CHAT_ID) throw new Error('Missing TELEGRAM_CHAT_ID env var.');
+
+  const form = new FormData();
+  form.append('chat_id', String(env.TELEGRAM_CHAT_ID));
+  form.append('caption', caption.slice(0, 1024));
+  if (env.TELEGRAM_THREAD_ID) form.append('message_thread_id', String(env.TELEGRAM_THREAD_ID));
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  form.append('document', blob, filename);
+
+  const url = `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendDocument`;
+  const res = await fetch(url, { method: 'POST', body: form });
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { data = { ok: false, raw: text }; }
+  if (!res.ok || !data?.ok) throw new Error(`Telegram send failed: ${res.status} ${text.slice(0, 400)}`);
+  return data;
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      ...corsHeaders(),
+      'content-type': 'application/json; charset=utf-8'
+    }
+  });
+}
+
+function corsHeaders() {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+  };
+}
+
+function toCsv(rows) {
+  return rows.map(row => row.map(csvEscape).join(',')).join('\n');
+}
+
+function csvEscape(value) {
+  const s = String(value ?? '');
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function primitive(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'object') return JSON.stringify(v);
+  return String(v);
+}
+
+function normalizeUpper(v) { return String(v || '').trim().toUpperCase(); }
+function normalizeText(v) { return String(v || '').trim(); }
+function safeNum(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
+function nullableNum(v) { const n = Number(v); return Number.isFinite(n) ? n : null; }
+function fmt(n) { const x = safeNum(n); return x > 0 ? `+${x}` : String(x); }
+function clampInt(v, fallback, min, max) {
+  const n = parseInt(v, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+function isoNowToronto() {
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'America/Toronto', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+  }).format(new Date()).replace(' ', 'T');
+}
+function isoDateNowToronto() {
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'America/Toronto', year: 'numeric', month: '2-digit', day: '2-digit'
+  }).format(new Date());
+}

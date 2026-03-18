@@ -1,0 +1,499 @@
+let schemaReady = false;
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    try {
+      if (request.method === "OPTIONS") {
+        return new Response(null, {
+          status: 204,
+          headers: corsHeaders()
+        });
+      }
+
+      if (url.pathname === "/health") {
+        const market = getTorontoMarketState();
+
+        return json({
+          ok: true,
+          worker: "bex-candles",
+          now: Date.now(),
+          hasDB: !!env.DB,
+          hasPricesBinding: !!env.PRICES,
+          pricesSource: "service-binding:PRICES",
+          market
+        });
+      }
+
+      if (url.pathname === "/ingest") {
+        const token = url.searchParams.get("token");
+
+        if (env.INGEST_TOKEN && token !== env.INGEST_TOKEN) {
+          return json({ ok: false, error: "Unauthorized" }, 401);
+        }
+
+        const result = await runIngest(env);
+
+        return json({
+          ok: true,
+          mode: "manual",
+          ...result
+        });
+      }
+
+      if (url.pathname === "/candles") {
+        await ensureTables(env);
+
+        const symbol = (url.searchParams.get("symbol") || "XAUUSD").toUpperCase();
+        const tf = (url.searchParams.get("tf") || "1m").toLowerCase();
+        const limit = clampInt(url.searchParams.get("limit"), 100, 1, 2000);
+        const table = tableForTf(tf);
+
+        const rows = await env.DB.prepare(`
+          SELECT symbol, bucket, open, high, low, close, volume
+          FROM ${table}
+          WHERE symbol = ?
+          ORDER BY bucket DESC
+          LIMIT ?
+        `).bind(symbol, limit).all();
+
+        return json({
+          ok: true,
+          symbol,
+          tf,
+          count: rows.results?.length || 0,
+          candles: (rows.results || []).reverse().map(r => ({
+            ...r,
+            isoTime: new Date(Number(r.bucket)).toISOString()
+          }))
+        });
+      }
+
+      if (url.pathname === "/snapshots") {
+        await ensureTables(env);
+
+        const symbol = (url.searchParams.get("symbol") || "XAUUSD").toUpperCase();
+        const limit = clampInt(url.searchParams.get("limit"), 50, 1, 500);
+
+        const rows = await env.DB.prepare(`
+          SELECT ts, symbol, price
+          FROM snapshots
+          WHERE symbol = ?
+          ORDER BY ts DESC
+          LIMIT ?
+        `).bind(symbol, limit).all();
+
+        return json({
+          ok: true,
+          symbol,
+          count: rows.results?.length || 0,
+          snapshots: (rows.results || []).reverse().map(r => ({
+            ...r,
+            isoTime: new Date(Number(r.ts)).toISOString()
+          }))
+        });
+      }
+
+      if (url.pathname === "/debug/prices") {
+        const prices = await getPricesSafe(env);
+        return json({ ok: true, prices });
+      }
+
+      return json({
+        ok: true,
+        worker: "bex-candles",
+        endpoints: ["/health", "/ingest", "/candles", "/snapshots", "/debug/prices"],
+        pricesSource: "service-binding:PRICES"
+      });
+    } catch (err) {
+      console.error("FETCH ERROR:", err);
+
+      return json({
+        ok: false,
+        error: err?.message || String(err),
+        stack: err?.stack || null
+      }, 500);
+    }
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      (async () => {
+        try {
+          const result = await runIngest(env);
+          console.log("SCHEDULED INGEST OK:", JSON.stringify(result));
+        } catch (err) {
+          console.error("SCHEDULED INGEST FAILED:", err);
+          throw err;
+        }
+      })()
+    );
+  }
+};
+
+async function runIngest(env) {
+  if (!env.DB) {
+    throw new Error("Missing DB binding");
+  }
+
+  await ensureTables(env);
+
+  const market = getTorontoMarketState();
+  if (market.isClosed) {
+    return {
+      skipped: true,
+      reason: "Market closed in Toronto weekend window",
+      market
+    };
+  }
+
+  const ts = Date.now();
+  const prices = await getPricesSafe(env);
+  const allowedSymbols = new Set([
+    "XAUUSD",
+    "XAGUSD",
+    "XAUCAD",
+    "XAGCAD",
+    "USDCAD",
+    "DXY",
+    "US10Y"
+  ]);
+
+  const filteredSymbols = extractSymbols(prices).filter(s => allowedSymbols.has(s.symbol));
+  const results = [];
+
+  for (const { symbol, price } of filteredSymbols) {
+    try {
+      if (!Number.isFinite(price)) {
+        results.push({ symbol, ok: false, error: "No price available" });
+        continue;
+      }
+
+      await persistSymbolTick(env, symbol, price, ts);
+      results.push({ symbol, ok: true, price: round(price, 6) });
+    } catch (err) {
+      console.error(`INGEST ERROR ${symbol}:`, err);
+      results.push({
+        symbol,
+        ok: false,
+        error: err?.message || String(err)
+      });
+    }
+  }
+
+  return {
+    skipped: false,
+    ts,
+    count: results.length,
+    symbols: filteredSymbols.map(s => s.symbol),
+    results
+  };
+}
+
+async function persistSymbolTick(env, symbol, price, ts) {
+  const bucket1m = bucketFor(ts, 1);
+  const bucket5m = bucketFor(ts, 5);
+  const bucket15m = bucketFor(ts, 15);
+  const bucket1h = bucketFor(ts, 60);
+
+  await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO snapshots (ts, symbol, price)
+      VALUES (?, ?, ?)
+    `).bind(ts, symbol, price),
+
+    env.DB.prepare(`
+      INSERT INTO candles_1m (symbol, bucket, open, high, low, close, volume)
+      VALUES (?, ?, ?, ?, ?, ?, 0)
+      ON CONFLICT(symbol, bucket) DO UPDATE SET
+        high = MAX(high, excluded.high),
+        low = MIN(low, excluded.low),
+        close = excluded.close
+    `).bind(symbol, bucket1m, price, price, price, price),
+
+    env.DB.prepare(`
+      INSERT INTO candles_5m (symbol, bucket, open, high, low, close, volume)
+      VALUES (?, ?, ?, ?, ?, ?, 0)
+      ON CONFLICT(symbol, bucket) DO UPDATE SET
+        high = MAX(high, excluded.high),
+        low = MIN(low, excluded.low),
+        close = excluded.close
+    `).bind(symbol, bucket5m, price, price, price, price),
+
+    env.DB.prepare(`
+      INSERT INTO candles_15m (symbol, bucket, open, high, low, close, volume)
+      VALUES (?, ?, ?, ?, ?, ?, 0)
+      ON CONFLICT(symbol, bucket) DO UPDATE SET
+        high = MAX(high, excluded.high),
+        low = MIN(low, excluded.low),
+        close = excluded.close
+    `).bind(symbol, bucket15m, price, price, price, price),
+
+    env.DB.prepare(`
+      INSERT INTO candles_1h (symbol, bucket, open, high, low, close, volume)
+      VALUES (?, ?, ?, ?, ?, ?, 0)
+      ON CONFLICT(symbol, bucket) DO UPDATE SET
+        high = MAX(high, excluded.high),
+        low = MIN(low, excluded.low),
+        close = excluded.close
+    `).bind(symbol, bucket1h, price, price, price, price)
+  ]);
+}
+
+async function ensureTables(env) {
+  if (schemaReady) return;
+
+  await env.DB.batch([
+    env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        symbol TEXT NOT NULL,
+        price REAL NOT NULL
+      )
+    `),
+
+    env.DB.prepare(`
+      CREATE INDEX IF NOT EXISTS idx_snapshots_symbol_ts
+      ON snapshots(symbol, ts DESC)
+    `),
+
+    env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS candles_1m (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        bucket INTEGER NOT NULL,
+        open REAL NOT NULL,
+        high REAL NOT NULL,
+        low REAL NOT NULL,
+        close REAL NOT NULL,
+        volume REAL NOT NULL DEFAULT 0,
+        UNIQUE(symbol, bucket)
+      )
+    `),
+
+    env.DB.prepare(`
+      CREATE INDEX IF NOT EXISTS idx_candles_1m_lookup
+      ON candles_1m(symbol, bucket DESC)
+    `),
+
+    env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS candles_5m (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        bucket INTEGER NOT NULL,
+        open REAL NOT NULL,
+        high REAL NOT NULL,
+        low REAL NOT NULL,
+        close REAL NOT NULL,
+        volume REAL NOT NULL DEFAULT 0,
+        UNIQUE(symbol, bucket)
+      )
+    `),
+
+    env.DB.prepare(`
+      CREATE INDEX IF NOT EXISTS idx_candles_5m_lookup
+      ON candles_5m(symbol, bucket DESC)
+    `),
+
+    env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS candles_15m (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        bucket INTEGER NOT NULL,
+        open REAL NOT NULL,
+        high REAL NOT NULL,
+        low REAL NOT NULL,
+        close REAL NOT NULL,
+        volume REAL NOT NULL DEFAULT 0,
+        UNIQUE(symbol, bucket)
+      )
+    `),
+
+    env.DB.prepare(`
+      CREATE INDEX IF NOT EXISTS idx_candles_15m_lookup
+      ON candles_15m(symbol, bucket DESC)
+    `),
+
+    env.DB.prepare(`
+      CREATE TABLE IF NOT EXISTS candles_1h (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        bucket INTEGER NOT NULL,
+        open REAL NOT NULL,
+        high REAL NOT NULL,
+        low REAL NOT NULL,
+        close REAL NOT NULL,
+        volume REAL NOT NULL DEFAULT 0,
+        UNIQUE(symbol, bucket)
+      )
+    `),
+
+    env.DB.prepare(`
+      CREATE INDEX IF NOT EXISTS idx_candles_1h_lookup
+      ON candles_1h(symbol, bucket DESC)
+    `)
+  ]);
+
+  schemaReady = true;
+}
+
+async function getPricesSafe(env) {
+  if (!env.PRICES || typeof env.PRICES.fetch !== "function") {
+    throw new Error("Missing PRICES service binding");
+  }
+
+  const candidates = [
+    "https://prices/api/prices",
+    "https://prices/prices",
+    "https://prices/"
+  ];
+
+  let lastError = null;
+
+  for (const endpoint of candidates) {
+    try {
+      const res = await env.PRICES.fetch(endpoint, {
+        method: "GET",
+        headers: { accept: "application/json" }
+      });
+
+      if (!res.ok) {
+        lastError = new Error(`Prices API failed at ${endpoint}: ${res.status}`);
+        continue;
+      }
+
+      const data = await res.json();
+
+      if (!data || typeof data !== "object") {
+        lastError = new Error(`Prices API returned invalid JSON at ${endpoint}`);
+        continue;
+      }
+
+      if (data.ok === false) {
+        lastError = new Error(data.error || `Prices API returned ok:false at ${endpoint}`);
+        continue;
+      }
+
+      return data;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw new Error(`Unable to fetch prices from PRICES binding: ${lastError?.message || "unknown error"}`);
+}
+
+function extractSymbols(prices) {
+  const reserved = new Set(["ok", "source", "ts", "timestamp", "marketNote"]);
+  const symbols = [];
+
+  for (const [key, value] of Object.entries(prices || {})) {
+    if (reserved.has(key)) continue;
+
+    const price = Number(value);
+    if (!Number.isFinite(price)) continue;
+
+    symbols.push({
+      symbol: String(key).toUpperCase(),
+      price
+    });
+  }
+
+  return symbols;
+}
+
+function tableForTf(tf) {
+  switch (tf) {
+    case "1m":
+      return "candles_1m";
+    case "5m":
+      return "candles_5m";
+    case "15m":
+      return "candles_15m";
+    case "1h":
+      return "candles_1h";
+    default:
+      throw new Error(`Unsupported tf: ${tf}`);
+  }
+}
+
+function bucketFor(ts, minutes) {
+  const size = minutes * 60000;
+  return Math.floor(Number(ts) / size) * size;
+}
+
+function getTorontoMarketState(now = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Toronto",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(now);
+
+  const weekday = parts.find(p => p.type === "weekday")?.value;
+  const hour = Number(parts.find(p => p.type === "hour")?.value);
+  const minute = Number(parts.find(p => p.type === "minute")?.value);
+
+  const dayMap = {
+    Sun: 0,
+    Mon: 1,
+    Tue: 2,
+    Wed: 3,
+    Thu: 4,
+    Fri: 5,
+    Sat: 6
+  };
+
+  const day = dayMap[weekday];
+  const minutesOfDay = hour * 60 + minute;
+  const friday1700 = 17 * 60;
+  const sunday1700 = 17 * 60;
+
+  const isClosed =
+    (day === 5 && minutesOfDay >= friday1700) ||
+    day === 6 ||
+    (day === 0 && minutesOfDay < sunday1700);
+
+  return {
+    timeZone: "America/Toronto",
+    day,
+    hour,
+    minute,
+    isClosed
+  };
+}
+
+function clampInt(v, fallback, min, max) {
+  const n = parseInt(v, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function round(value, digits = 4) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const factor = 10 ** digits;
+  return Math.round(n * factor) / factor;
+}
+
+function corsHeaders() {
+  return {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET,POST,OPTIONS",
+    "access-control-allow-headers": "content-type,authorization"
+  };
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...corsHeaders()
+    }
+  });
+}

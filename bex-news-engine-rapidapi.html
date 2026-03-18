@@ -1,0 +1,451 @@
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    try {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: corsHeaders() });
+      }
+
+      if (url.pathname === '/health') {
+        return json({
+          ok: true,
+          worker: 'bex-news-engine-rapidapi',
+          now: Date.now(),
+          provider: getProvider(env),
+          has_rapidapi_key: !!env.RAPIDAPI_KEY,
+          rapidapi_host: String(env.RAPIDAPI_HOST || 'economic-events-calendar.p.rapidapi.com').trim() || null,
+          has_fmp_key: !!env.FMP_API_KEY,
+          has_te_key: !!env.TE_API_KEY,
+          endpoints: [
+            '/health',
+            '/calendar?days=3&currency=USD',
+            '/risk?symbol=XAUUSD',
+            '/risk?symbol=XAGUSD&before=30&after=15'
+          ]
+        });
+      }
+
+      if (url.pathname === '/calendar') {
+        const provider = getProvider(env);
+        const days = clampInt(url.searchParams.get('days'), 3, 1, 14);
+        const currency = normalizeText(url.searchParams.get('currency') || 'USD');
+        const events = await fetchEvents(env, provider, days, currency);
+        return json({ ok: true, provider, days, currency, count: events.length, events });
+      }
+
+      if (url.pathname === '/risk') {
+        const provider = getProvider(env);
+        const symbol = normalizeText(url.searchParams.get('symbol') || 'XAUUSD');
+        const days = clampInt(url.searchParams.get('days'), 3, 1, 14);
+        const before = clampInt(url.searchParams.get('before'), 30, 1, 180);
+        const after = clampInt(url.searchParams.get('after'), 15, 1, 180);
+        const currency = normalizeText(url.searchParams.get('currency') || 'USD');
+        const events = await fetchEvents(env, provider, days, currency);
+        const risk = buildRisk(symbol, events, { beforeMinutes: before, afterMinutes: after });
+        return json({ ok: true, provider, symbol, ...risk });
+      }
+
+      return json({ ok: false, error: 'Not found', path: url.pathname }, 404);
+    } catch (err) {
+      return json({ ok: false, error: err?.message || String(err) }, 500);
+    }
+  }
+};
+
+function getProvider(env) {
+  const p = String(env.NEWS_PROVIDER || 'rapidapi').trim().toLowerCase();
+  if (p === 'fmp') return 'fmp';
+  if (p === 'te') return 'te';
+  return 'rapidapi';
+}
+
+async function fetchEvents(env, provider, days, currency) {
+  if (provider === 'fmp') return fetchFmpEvents(env, days, currency);
+  if (provider === 'te') return fetchTradingEconomicsEvents(env, days, currency);
+  return fetchRapidApiEvents(env, days, currency);
+}
+
+async function fetchRapidApiEvents(env, days, currency) {
+  const key = String(env.RAPIDAPI_KEY || '').trim();
+  const host = String(env.RAPIDAPI_HOST || 'economic-events-calendar.p.rapidapi.com').trim();
+  if (!key) throw new Error('Missing RAPIDAPI_KEY');
+  if (!host) throw new Error('Missing RAPIDAPI_HOST');
+
+  const queryCountry = currency === 'USD' ? 'US,GB' : 'US';
+  const endpoint = `https://${host}/economic-events/tradingview?countries=${encodeURIComponent(queryCountry)}`;
+  const r = await fetch(endpoint, {
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'x-rapidapi-key': key,
+      'x-rapidapi-host': host
+    }
+  });
+
+  const text = await r.text();
+  if (!r.ok) throw new Error(`RapidAPI failed: ${r.status} ${text.slice(0, 250)}`);
+
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error('RapidAPI returned invalid JSON');
+  }
+
+  const arr = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.data)
+      ? raw.data
+      : Array.isArray(raw?.result)
+        ? raw.result
+        : Array.isArray(raw?.events)
+          ? raw.events
+          : [];
+
+  const now = Date.now();
+  const maxTs = now + days * 86400000;
+
+  return arr
+    .map(normalizeRapidApiEvent)
+    .filter(Boolean)
+    .filter(e => !currency || e.currency === currency)
+    .filter(e => e.ts >= now - 86400000 && e.ts <= maxTs)
+    .sort((a, b) => a.ts - b.ts);
+}
+
+function normalizeRapidApiEvent(row) {
+  const dt =
+    row?.date ||
+    row?.datetime ||
+    row?.timestamp ||
+    row?.time ||
+    row?.event_time ||
+    row?.CalendarDate ||
+    row?.Date;
+
+  const ts = parseTs(dt);
+  if (!Number.isFinite(ts)) return null;
+
+  const event = normalizeText(
+    row?.event || row?.name || row?.title || row?.indicator || row?.event_name || row?.Event || 'UNKNOWN_EVENT'
+  );
+
+  const currency = normalizeText(
+    row?.currency || row?.Currency || row?.currencyCode || row?.countryCode || inferCurrencyFromCountry(row)
+  );
+
+  const country = String(row?.country || row?.Country || row?.countryName || '').trim() || null;
+  const impact = inferImpact(row);
+
+  return {
+    source: 'rapidapi',
+    event,
+    currency,
+    country,
+    impact,
+    actual: firstValue(row?.actual, row?.Actual, row?.value),
+    forecast: firstValue(row?.forecast, row?.Forecast, row?.consensus),
+    previous: firstValue(row?.previous, row?.Previous, row?.prior),
+    ts,
+    iso_time: new Date(ts).toISOString(),
+    raw: {
+      id: firstValue(row?.id, row?.eventId, row?.calendarId),
+      sentiment: firstValue(row?.sentiment, row?.sentimentLevel),
+      importance: firstValue(row?.importance, row?.Importance, row?.impact, row?.impactTitle)
+    }
+  };
+}
+
+function inferCurrencyFromCountry(row) {
+  const c = normalizeText(row?.country || row?.Country || row?.countryCode || '');
+  if (['US', 'USA', 'UNITED STATES'].includes(c)) return 'USD';
+  if (['GB', 'UK', 'UNITED KINGDOM'].includes(c)) return 'GBP';
+  if (['CA', 'CANADA'].includes(c)) return 'CAD';
+  if (['EU', 'EUR', 'EURO AREA', 'EUROZONE'].includes(c)) return 'EUR';
+  return '';
+}
+
+async function fetchFmpEvents(env, days, currency) {
+  const key = String(env.FMP_API_KEY || '').trim();
+  if (!key) throw new Error('Missing FMP_API_KEY');
+
+  const today = new Date();
+  const from = isoDate(today);
+  const to = isoDate(new Date(today.getTime() + days * 86400000));
+  const endpoint = `https://financialmodelingprep.com/stable/economic-calendar?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&apikey=${encodeURIComponent(key)}`;
+  const r = await fetch(endpoint, { headers: { accept: 'application/json' } });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`FMP failed: ${r.status} ${text.slice(0, 200)}`);
+
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error('FMP returned invalid JSON');
+  }
+
+  const arr = Array.isArray(raw) ? raw : [];
+  return arr
+    .map(normalizeFmpEvent)
+    .filter(Boolean)
+    .filter(e => !currency || e.currency === currency)
+    .sort((a, b) => a.ts - b.ts);
+}
+
+function normalizeFmpEvent(row) {
+  const dt = row?.date || row?.datetime || row?.eventDate || row?.releaseDate;
+  const ts = parseTs(dt);
+  if (!Number.isFinite(ts)) return null;
+
+  const event = normalizeText(row?.event || row?.name || row?.title || row?.indicator || 'UNKNOWN_EVENT');
+  const currency = normalizeText(row?.currency || row?.countryCode || '');
+  const country = String(row?.country || '').trim() || null;
+  const impact = inferImpact(row);
+
+  return {
+    source: 'fmp',
+    event,
+    currency,
+    country,
+    impact,
+    actual: row?.actual ?? null,
+    forecast: row?.forecast ?? null,
+    previous: row?.previous ?? null,
+    ts,
+    iso_time: new Date(ts).toISOString(),
+    raw: { date: dt, unit: row?.unit ?? null }
+  };
+}
+
+async function fetchTradingEconomicsEvents(env, days, currency) {
+  const key = String(env.TE_API_KEY || '').trim();
+  if (!key) throw new Error('Missing TE_API_KEY');
+
+  const countries = currency === 'USD' ? 'united states' : '';
+  const span = Math.max(1, Math.min(12, Math.ceil(days / 30)));
+  const endpoint = countries
+    ? `https://api.tradingeconomics.com/icalendar/country/${encodeURIComponent(countries)}/indicator/interest-rate,cpi,core-inflation-rate,non-farm-payrolls,unemployment-rate,gdp-growth-rate,retail-sales?c=${encodeURIComponent(key)}&span=${span}M`
+    : `https://api.tradingeconomics.com/calendar/country/all?c=${encodeURIComponent(key)}`;
+
+  const r = await fetch(endpoint, { headers: { accept: countries ? 'text/calendar' : 'application/json' } });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`Trading Economics failed: ${r.status} ${text.slice(0, 200)}`);
+
+  if (countries) return parseTeIcs(text, currency);
+
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error('Trading Economics returned invalid JSON');
+  }
+
+  return (Array.isArray(raw) ? raw : [])
+    .map(normalizeTeEvent)
+    .filter(Boolean)
+    .filter(e => !currency || e.currency === currency)
+    .sort((a, b) => a.ts - b.ts);
+}
+
+function parseTeIcs(ics, currency) {
+  const lines = String(ics || '').split(/\r?\n/);
+  const events = [];
+  let current = null;
+
+  for (const line of lines) {
+    if (line === 'BEGIN:VEVENT') current = {};
+    else if (line === 'END:VEVENT' && current) {
+      const ts = parseTs(current.DTSTART || current['DTSTART;VALUE=DATE']);
+      if (Number.isFinite(ts)) {
+        events.push({
+          source: 'te',
+          event: normalizeText(current.SUMMARY || 'UNKNOWN_EVENT'),
+          currency,
+          country: 'UNITED STATES',
+          impact: inferImpact({ event: current.SUMMARY }),
+          actual: null,
+          forecast: null,
+          previous: null,
+          ts,
+          iso_time: new Date(ts).toISOString(),
+          raw: { description: current.DESCRIPTION || null }
+        });
+      }
+      current = null;
+    } else if (current && line.includes(':')) {
+      const idx = line.indexOf(':');
+      const key = line.slice(0, idx);
+      const value = line.slice(idx + 1);
+      current[key] = value;
+    }
+  }
+
+  return events.sort((a, b) => a.ts - b.ts);
+}
+
+function normalizeTeEvent(row) {
+  const dt = row?.Date || row?.date || row?.CalendarDate || row?.ReferenceDate;
+  const ts = parseTs(dt);
+  if (!Number.isFinite(ts)) return null;
+
+  return {
+    source: 'te',
+    event: normalizeText(row?.Event || row?.event || row?.Title || 'UNKNOWN_EVENT'),
+    currency: normalizeText(row?.Currency || row?.currency || ''),
+    country: String(row?.Country || row?.country || '').trim() || null,
+    impact: inferImpact(row),
+    actual: row?.Actual ?? row?.actual ?? null,
+    forecast: row?.Forecast ?? row?.forecast ?? null,
+    previous: row?.Previous ?? row?.previous ?? null,
+    ts,
+    iso_time: new Date(ts).toISOString(),
+    raw: {
+      importance: row?.Importance ?? row?.importance ?? null,
+      category: row?.Category ?? row?.category ?? null
+    }
+  };
+}
+
+function buildRisk(symbol, events, cfg) {
+  const now = Date.now();
+  const beforeMs = cfg.beforeMinutes * 60000;
+  const afterMs = cfg.afterMinutes * 60000;
+
+  const relevant = events.filter(e => isRelevantForSymbol(symbol, e));
+  const nearest = relevant
+    .map(e => ({ ...e, minutes_to_event: Math.round((e.ts - now) / 60000) }))
+    .sort((a, b) => Math.abs(a.ts - now) - Math.abs(b.ts - now))[0] || null;
+
+  let block_new_entries = false;
+  let news_risk = 'LOW';
+  let reason = 'no_relevant_event_window';
+
+  if (nearest) {
+    const diff = nearest.ts - now;
+    if (diff >= 0 && diff <= beforeMs) {
+      block_new_entries = true;
+      news_risk = 'HIGH';
+      reason = 'high_impact_event_imminent';
+    } else if (diff < 0 && Math.abs(diff) <= afterMs) {
+      block_new_entries = true;
+      news_risk = 'HIGH';
+      reason = 'high_impact_event_recently_released';
+    } else if (Math.abs(diff) <= 180 * 60000) {
+      news_risk = 'ELEVATED';
+      reason = 'high_impact_event_nearby';
+    }
+  }
+
+  return {
+    news_risk,
+    block_new_entries,
+    before_minutes: cfg.beforeMinutes,
+    after_minutes: cfg.afterMinutes,
+    nearest_event: nearest,
+    relevant_count: relevant.length,
+    reason,
+    should_reduce_confidence: news_risk !== 'LOW',
+    suggested_confidence_penalty: news_risk === 'HIGH' ? 12 : news_risk === 'ELEVATED' ? 5 : 0
+  };
+}
+
+function isRelevantForSymbol(symbol, event) {
+  const s = normalizeText(symbol);
+  const isMetals = ['XAUUSD', 'XAGUSD', 'XAUCAD', 'XAGCAD'].includes(s);
+  if (!isMetals) return event.currency === 'USD';
+  if (event.currency !== 'USD') return false;
+  if (event.impact === 'LOW') return false;
+  return isHighImpactEventName(event.event);
+}
+
+function isHighImpactEventName(name) {
+  const n = normalizeText(name);
+  return [
+    'CPI', 'CORE CPI', 'INFLATION RATE', 'CORE PCE', 'PCE', 'NON FARM PAYROLLS', 'NFP',
+    'FOMC', 'FED INTEREST RATE DECISION', 'INTEREST RATE DECISION', 'POWELL', 'GDP',
+    'RETAIL SALES', 'UNEMPLOYMENT RATE', 'JOBLESS CLAIMS', 'ISM'
+  ].some(k => n.includes(k));
+}
+
+function inferImpact(row) {
+  const raw = normalizeText(
+    row?.impact || row?.Importance || row?.importance || row?.importanceLevel || row?.impactTitle || row?.sentiment || ''
+  );
+  if (['HIGH', '3', 'THREE', 'RED', 'STRONG'].includes(raw)) return 'HIGH';
+  if (['MEDIUM', '2', 'TWO', 'YELLOW', 'MODERATE'].includes(raw)) return 'MEDIUM';
+  if (['LOW', '1', 'ONE', 'GREEN', 'WEAK'].includes(raw)) return 'LOW';
+
+  const event = normalizeText(row?.event || row?.Event || row?.name || row?.title || '');
+  if (isHighImpactEventName(event)) return 'HIGH';
+  return 'MEDIUM';
+}
+
+function firstValue(...vals) {
+  for (const v of vals) {
+    if (v !== undefined && v !== null && String(v).trim() !== '') return v;
+  }
+  return null;
+}
+
+function parseTs(value) {
+  if (value == null) return NaN;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value > 1e12 ? value : value * 1000;
+  }
+  const s = String(value).trim();
+  if (!s) return NaN;
+  if (/^\d{8}T\d{6}Z$/.test(s)) {
+    const y = Number(s.slice(0, 4));
+    const m = Number(s.slice(4, 6)) - 1;
+    const d = Number(s.slice(6, 8));
+    const hh = Number(s.slice(9, 11));
+    const mm = Number(s.slice(11, 13));
+    const ss = Number(s.slice(13, 15));
+    return Date.UTC(y, m, d, hh, mm, ss);
+  }
+  if (/^\d{8}$/.test(s)) {
+    const y = Number(s.slice(0, 4));
+    const m = Number(s.slice(4, 6)) - 1;
+    const d = Number(s.slice(6, 8));
+    return Date.UTC(y, m, d, 0, 0, 0);
+  }
+  const ts = Date.parse(s);
+  return Number.isFinite(ts) ? ts : NaN;
+}
+
+function normalizeText(v) {
+  return String(v || '').trim().toUpperCase();
+}
+
+function isoDate(d) {
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function clampInt(v, fallback, lo, hi) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, Math.round(n)));
+}
+
+function corsHeaders() {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Max-Age': '86400'
+  };
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      ...corsHeaders()
+    }
+  });
+}

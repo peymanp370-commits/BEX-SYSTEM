@@ -1,0 +1,110 @@
+<script type="module">
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    try {
+      if (url.pathname === "/health") {
+        return json({
+          ok: true,
+          worker: "bex-signal-adaptation",
+          version: "v7.4-learnsafe",
+          mode: "soft-learning",
+          hasDB: !!env.DB
+        });
+      }
+
+      if (url.pathname === "/adapt") {
+        const symbol = normalize(url.searchParams.get("symbol"));
+        const setup = normalize(url.searchParams.get("setup"));
+
+        if (!symbol) {
+          return json({ ok: false, error: "missing_symbol" }, 400);
+        }
+
+        const stats = await getStats(env, symbol, setup);
+        const adjustment = buildAdjustment(stats);
+
+        return json({
+          ok: true,
+          symbol,
+          setup,
+          stats,
+          adjustment
+        });
+      }
+
+      return json({ ok: false }, 404);
+
+    } catch (err) {
+      return json({ ok: false, error: err.message }, 500);
+    }
+  }
+};
+
+// ======================
+// 📊 STATS
+// ======================
+
+async function getStats(env, symbol, setup) {
+  let query = `
+    SELECT
+      COUNT(*) as total,
+      SUM(CASE WHEN outcome_type = 'WIN' THEN 1 ELSE 0 END) as wins,
+      SUM(CASE WHEN outcome_type = 'LOSS' THEN 1 ELSE 0 END) as losses,
+      AVG(pnl_net) as avg_pnl
+    FROM mt5_trade_history
+    WHERE symbol = ?
+  `;
+
+  const binds = [symbol];
+
+  if (setup) {
+    query += ` AND setup_type = ?`;
+    binds.push(setup);
+  }
+
+  const row = await env.DB.prepare(query).bind(...binds).first();
+
+  return row || {};
+}
+
+// ======================
+// 🧠 BUILD ADJUSTMENT
+// ======================
+
+function buildAdjustment(stats) {
+  const total = stats.total || 0;
+
+  if (total < 10) {
+    return {
+      weight: 1,
+      note: "not enough data"
+    };
+  }
+
+  const winRate = (stats.wins || 0) / total;
+  let weight = 1;
+
+  if (winRate > 0.6) weight = 1.1;
+  if (winRate < 0.4) weight = 0.9;
+
+  return {
+    weight,
+    win_rate: winRate,
+    sample_size: total
+  };
+}
+
+// ======================
+function normalize(v) {
+  return String(v || "").toUpperCase();
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json" }
+  });
+}
+</script>
